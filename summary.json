@@ -1,0 +1,44 @@
+{
+  "problem": "PC-001964",
+  "status": "partial_result",
+  "title": "Quantitative role of wavelength-scale local geometrical complexity in 3D vector light localization",
+  "theorems": {
+    "T1_sharp_max_fL_bare_n3": 0.64,
+    "T1_sharp_max_fL_eps_n3": 1.7777777777777777,
+    "T1_laminate_rho044_fL_bare": 0.34431441048034934,
+    "T1_laminate_rho044_fL_eps": 1.7521777777777778,
+    "T1_bound_violations_across_213_fields": 0,
+    "T2_mie_MD_b1_kr_pole": [0.9871178379885931, -0.06057881495154359],
+    "T2_dimer_h001_I_gap_L64": 339.39538,
+    "T2_spheroid_2_1_rho_VH": 0.02581386902985488,
+    "T3_PY_S0_rho044": 0.02782507922136713,
+    "T3_PY_qmax_d_rho044": 6.7784562244044,
+    "T3_lstar_PY044_over_Poisson_kr070_neff187": 6.73776870893,
+    "T3_lstar_PY044_over_Poisson_kr100_neff187": 0.96507975402,
+    "T3_fresnel_ze_over_lstar_neff187": 4.515388,
+    "T3_discriminant_kL16_uncorr121_neff187": "negative_no_real_root"
+  },
+  "slurm_3d_maxwell_v2": {
+    "total_runs": 71,
+    "primary_runs": 63,
+    "deep_runs": 4,
+    "mesh_pair_runs": 4,
+    "selftest_tfsf_leak": 2.34321883155e-14,
+    "selftest_sponge_refl": 8.53590785499e-14,
+    "hh_max_div_ET_rel": 5.01e-15,
+    "hh_max_orth_LT_rel": 1.24e-15,
+    "non_overlap_violations_total": 18,
+    "grf_matched_fL070_collapse_ratio": 9.37,
+    "grf_vs_hs_fine_D_early_ratio": 0.325
+  },
+  "zenodo_audit": {
+    "doi": "10.5281/zenodo.20937859",
+    "fig1_grains": 9000,
+    "fig1_sphericity_mean": 0.822217,
+    "fig1_req_over_rcirc_mean": 0.579378,
+    "fig1_req_cv": 0.134182,
+    "fig2_spacing_raw_sum_142_over_141": 1.0070926,
+    "figA4_XL213_late_slope": -0.6787,
+    "synthetic_poisson_g035_r_tilde_bias": [0.3885, 0.5148]
+  }
+}
