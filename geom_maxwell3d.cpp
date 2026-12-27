@@ -1003,9 +1003,15 @@ struct SimConfig {
     double rho_target = 0.44;
     double kr_center = 1.00;
     double kr_sigma = 0.28;
+    double kr_min = 0.45;
+    double kr_max = 1.35;
+    double hh_kr1 = 0.70;
+    double hh_kr2 = 1.00;
     int steps = 32000;
     uint64_t seed = 101;
     bool index_matched = false;
+    bool boundary_matched_only = false;
+    double eps_ext_override = 0.0;
     bool vacuum = false;
     bool selftest = false;
     bool packonly = false;
@@ -1029,6 +1035,13 @@ struct GeomAudit {
     long long n_diel_mon_r;
     long long n_diel_src;
     long long n_diel_mon_t;
+    double eps_ext;
+    double eps_gap;
+    bool boundary_matched_only;
+    long long n_interior_gap_pure_cells;
+    long long n_interior_gap_bad_cells;
+    double interior_gap_eps_min;
+    double interior_gap_eps_max;
 };
 
 static std::string hash_grain_list(const std::vector<Grain>& grains) {
@@ -1057,18 +1070,45 @@ static std::string hash_grain_list(const std::vector<Grain>& grains) {
 
 static void fill_permittivity_yee(
     int Nx, int Ny, int Nz, double dx, double z_slab0, double Lz_slab,
-    double eps_bg, double eps_grain, const std::vector<Grain>& grains,
+    double eps_ext, double eps_gap, double eps_grain, const std::vector<Grain>& grains,
     std::vector<double>& epsx, std::vector<double>& epsy, std::vector<double>& epsz,
     double& rho_slab_vox, double& rho_slab_total_equiv,
     double& grain_z_min_rel, double& grain_z_max_rel,
     int sub_n = 4) {
     double Lx = Nx * dx, Ly = Ny * dx;
+    double z_slab1 = z_slab0 + Lz_slab;
+    int ks0 = static_cast<int>(std::llround(z_slab0 / dx));
+    int ks1 = static_cast<int>(std::llround(z_slab1 / dx));
     auto id = [&](int i, int j, int k) -> size_t {
         return (static_cast<size_t>(k) * Ny + j) * Nx + i;
     };
-    std::fill(epsx.begin(), epsx.end(), eps_bg);
-    std::fill(epsy.begin(), epsy.end(), eps_bg);
-    std::fill(epsz.begin(), epsz.end(), eps_bg);
+    auto bg_eps_at_z = [&](double z_world) -> double {
+        return (z_world >= z_slab0 && z_world < z_slab1) ? eps_gap : eps_ext;
+    };
+    std::fill(epsx.begin(), epsx.end(), eps_ext);
+    std::fill(epsy.begin(), epsy.end(), eps_ext);
+    std::fill(epsz.begin(), epsz.end(), eps_ext);
+    if (std::abs(eps_gap - eps_ext) > 1e-12) {
+        double inv_sn0 = 1.0 / sub_n;
+        for (int k = std::max(0, ks0 - 1); k <= std::min(Nz - 1, ks1 + 1); ++k) {
+            // Ex, Ey live at z = k*dx (subcells [k-0.5, k+0.5]); Ez lives at z = (k+0.5)*dx (subcells [k, k+1]).
+            double tr_xy = 0.0;
+            for (int sz = 0; sz < sub_n; ++sz)
+                tr_xy += bg_eps_at_z((k - 0.5 + (sz + 0.5) * inv_sn0) * dx);
+            double e_xy = tr_xy * inv_sn0;
+            double inv_z = 0.0;
+            for (int sz = 0; sz < sub_n; ++sz)
+                inv_z += 1.0 / bg_eps_at_z((k + (sz + 0.5) * inv_sn0) * dx);
+            double e_z = sub_n / inv_z;
+            for (int j = 0; j < Ny; ++j)
+                for (int i = 0; i < Nx; ++i) {
+                    size_t p = id(i, j, k);
+                    epsx[p] = e_xy;
+                    epsy[p] = e_xy;
+                    epsz[p] = e_z;
+                }
+        }
+    }
     if (grains.empty()) {
         rho_slab_vox = 0.0;
         rho_slab_total_equiv = 0.0;
@@ -1105,23 +1145,23 @@ static void fill_permittivity_yee(
 
     auto sample_eps = [&](double x, double y, double z_world) -> double {
         double z_loc = z_world - z_slab0;
+        double ebg = bg_eps_at_z(z_world);
         int b = static_cast<int>(std::floor((z_loc - zb0) / bw));
-        if (b < 0 || b >= nz_b) return eps_bg;
+        if (b < 0 || b >= nz_b) return ebg;
         Vec3 pt = {x, y, z_loc};
         for (int gi : zbuck[b]) {
             if (point_in_grain(grains[gi], pt, Lx, Ly)) return eps_grain;
         }
-        return eps_bg;
+        return ebg;
     };
 
     double inv_sn = 1.0 / sub_n;
     // Directional Farjadpour subcell effective permittivity (harmonic along edge axis, arithmetic transverse).
-    // Strictly in [min(eps_bg, eps_grain), max(eps_bg, eps_grain)], symmetric positive-definite diagonal!
+    // Strictly in [min(eps_gap, eps_ext, eps_grain), max(eps_gap, eps_ext, eps_grain)], SPD diagonal!
     double vox_fill_sum = 0.0;
     double vox_fill_all = 0.0;
     long long vox_cnt = 0;
-    int ks0 = static_cast<int>(std::llround(z_slab0 / dx));
-    int ks1 = static_cast<int>(std::llround((z_slab0 + Lz_slab) / dx));
+    double grain_thresh = 0.5 * (std::max(eps_gap, eps_ext) + eps_grain);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:vox_fill_sum,vox_fill_all,vox_cnt)
@@ -1146,7 +1186,7 @@ static void fill_permittivity_yee(
                 if (!near) continue;
 
                 // Track exact grain fill fraction at cell centers (both inside [z_slab0, z_slab0+Lz_slab] and total equiv).
-                if (sample_eps(cx, cy, (k + 0.5) * dx) > 0.5 * (eps_bg + eps_grain)) {
+                if (sample_eps(cx, cy, (k + 0.5) * dx) > grain_thresh) {
                     vox_fill_all += 1.0;
                     if (k >= ks0 && k < ks1) vox_fill_sum += 1.0;
                 }
@@ -1210,16 +1250,22 @@ static void fill_permittivity_yee(
 
 static GeomAudit audit_yee_geometry(
     int Nx, int Ny, int Nz, double dx, double z_slab0, double Lz_slab,
-    int k_mon_r, int k_src, int k_mon_t, double eps_bg,
+    int k_mon_r, int k_src, int k_mon_t, double eps_ext, double eps_gap, bool boundary_matched_only,
     const std::vector<double>& epsx, const std::vector<double>& epsy, const std::vector<double>& epsz,
     const std::vector<Grain>& grains, double grain_z_min_rel, double grain_z_max_rel,
     double rho_slab_total_equiv) {
     GeomAudit ga{};
+    double Lx = Nx * dx, Ly = Ny * dx;
     ga.grain_list_hash = hash_grain_list(grains);
     ga.grain_z_min_rel = grain_z_min_rel;
     ga.grain_z_max_rel = grain_z_max_rel;
     ga.rho_slab_total_equiv = rho_slab_total_equiv;
+    ga.eps_ext = eps_ext;
+    ga.eps_gap = eps_gap;
+    ga.boundary_matched_only = boundary_matched_only;
     double z_slab1 = z_slab0 + Lz_slab;
+    int ks0 = static_cast<int>(std::llround(z_slab0 / dx));
+    int ks1 = static_cast<int>(std::llround(z_slab1 / dx));
     ga.z_mon_r_rel = k_mon_r * dx - z_slab0;
     ga.z_src_rel = k_src * dx - z_slab0;
     ga.z_mon_t_rel = k_mon_t * dx - z_slab1;
@@ -1229,9 +1275,9 @@ static GeomAudit audit_yee_geometry(
     };
     auto is_diel = [&](int i, int j, int k) -> bool {
         size_t p = id(i, j, k);
-        return (std::abs(epsx[p] - eps_bg) > 1e-12 ||
-                std::abs(epsy[p] - eps_bg) > 1e-12 ||
-                std::abs(epsz[p] - eps_bg) > 1e-12);
+        return (std::abs(epsx[p] - eps_ext) > 1e-12 ||
+                std::abs(epsy[p] - eps_ext) > 1e-12 ||
+                std::abs(epsz[p] - eps_ext) > 1e-12);
     };
     int k_min = Nz, k_max = -1;
     for (int k = 0; k < Nz; ++k) {
@@ -1274,6 +1320,50 @@ static GeomAudit audit_yee_geometry(
             << " n_diel_src=" << ga.n_diel_src << " n_diel_mon_t=" << ga.n_diel_mon_t;
         throw std::runtime_error(msg.str());
     }
+    // Verify interior inter-grain gap permittivity strictly equals eps_gap inside [ks0+1, ks1-1).
+    ga.n_interior_gap_pure_cells = 0;
+    ga.n_interior_gap_bad_cells = 0;
+    ga.interior_gap_eps_min = 1e9;
+    ga.interior_gap_eps_max = -1e9;
+    if (!grains.empty() && ks1 - 1 > ks0 + 1) {
+        for (int k = ks0 + 1; k < ks1 - 1; ++k) {
+            double cz = (k + 0.5) * dx - z_slab0;
+            for (int j = 0; j < Ny; ++j) {
+                double cy = (j + 0.5) * dx;
+                for (int i = 0; i < Nx; ++i) {
+                    double cx = (i + 0.5) * dx;
+                    bool near = false;
+                    for (const auto& g : grains) {
+                        double dxp = min_img(cx - g.c.x, Lx);
+                        double dyp = min_img(cy - g.c.y, Ly);
+                        double dzp = cz - g.c.z;
+                        double rlim = g.scale * g.r_circ * 1.04 + 1.6 * dx;
+                        if (dxp * dxp + dyp * dyp + dzp * dzp <= rlim * rlim) { near = true; break; }
+                    }
+                    if (!near) {
+                        size_t p = id(i, j, k);
+                        ga.n_interior_gap_pure_cells++;
+                        double emin = std::min({epsx[p], epsy[p], epsz[p]});
+                        double emax = std::max({epsx[p], epsy[p], epsz[p]});
+                        ga.interior_gap_eps_min = std::min(ga.interior_gap_eps_min, emin);
+                        ga.interior_gap_eps_max = std::max(ga.interior_gap_eps_max, emax);
+                        if (std::abs(epsx[p] - eps_gap) > 1e-12 ||
+                            std::abs(epsy[p] - eps_gap) > 1e-12 ||
+                            std::abs(epsz[p] - eps_gap) > 1e-12) {
+                            ga.n_interior_gap_bad_cells++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (ga.n_interior_gap_pure_cells == 0) {
+        ga.interior_gap_eps_min = eps_gap;
+        ga.interior_gap_eps_max = eps_gap;
+    }
+    if (ga.n_interior_gap_bad_cells != 0) {
+        throw std::runtime_error("Interior gap permittivity mismatch detected!");
+    }
     return ga;
 }
 
@@ -1297,7 +1387,12 @@ static int run_simulation(const SimConfig& cfg) {
     int k_slab1 = k_slab0 + Nz_slab;
     double z_slab0 = k_slab0 * dx;
     double eps_grain = cfg.n_grain * cfg.n_grain;
-    double eps_bg = cfg.index_matched ? ((1.0 - cfg.rho_target) + cfg.rho_target * eps_grain) : 1.0;
+    double eps_eff_default = (1.0 - cfg.rho_target) + cfg.rho_target * eps_grain;
+    double eps_ext = (cfg.index_matched || cfg.boundary_matched_only)
+                         ? ((cfg.eps_ext_override > 0.0) ? cfg.eps_ext_override : eps_eff_default)
+                         : 1.0;
+    double eps_gap = (cfg.index_matched && !cfg.boundary_matched_only) ? eps_ext : 1.0;
+    double eps_bg = eps_ext; // exterior medium seen by sponge, 1D TFSF grid, and monitors
     double n_bg = std::sqrt(eps_bg);
 
     PackingStats pstat{};
@@ -1339,7 +1434,7 @@ static int run_simulation(const SimConfig& cfg) {
         rho_vox = rho_total_equiv = 0.44;
     } else if (!cfg.selftest && !cfg.vacuum) {
         fill_permittivity_yee(Nx, Ny, Nz, dx, z_slab0, Nz_slab * dx,
-                              eps_bg, eps_grain, grains, epsx, epsy, epsz,
+                              eps_ext, eps_gap, eps_grain, grains, epsx, epsy, epsz,
                               rho_vox, rho_total_equiv, grain_z_min_rel, grain_z_max_rel, 4);
     }
     pstat.rho_slab_vox = rho_vox;
@@ -1376,7 +1471,7 @@ static int run_simulation(const SimConfig& cfg) {
         throw std::runtime_error("Invalid monitor/source index placement relative to sponge.");
     }
     GeomAudit ga = audit_yee_geometry(
-        Nx, Ny, Nz, dx, z_slab0, Nz_slab * dx, k_mon_r, k_src, k_mon_t, eps_bg,
+        Nx, Ny, Nz, dx, z_slab0, Nz_slab * dx, k_mon_r, k_src, k_mon_t, eps_ext, eps_gap, cfg.boundary_matched_only,
         epsx, epsy, epsz, grains, grain_z_min_rel, grain_z_max_rel, rho_total_equiv);
 
     // Broadband soft unidirectional plane-wave pulse (J_x + M_y) centered at kr_center.
@@ -1391,7 +1486,7 @@ static int run_simulation(const SimConfig& cfg) {
 
     // Frequency probes for late-time DFT transmission spectrum & near-field maps.
     const int n_freq = 451;
-    double kr_min = 0.45, kr_max = 1.35;
+    double kr_min = cfg.kr_min, kr_max = cfg.kr_max;
     std::vector<double> freq_kr(n_freq);
     for (int f = 0; f < n_freq; ++f)
         freq_kr[f] = kr_min + (kr_max - kr_min) * f / (n_freq - 1);
@@ -1605,9 +1700,9 @@ static int run_simulation(const SimConfig& cfg) {
                 spec_Ey[f] += ey_avg * eph * dt;
             }
         }
-        // Late-time 3D complex phasors at kr = 0.70 and kr = 1.00 (every 4th step).
+        // Late-time 3D complex phasors at hh_kr1 (default 0.70) and hh_kr2 (default 1.00) (every 4th step).
         if (record_modes && t >= t_cut_spec && (step % 4) == 0) {
-            double ang70 = 0.70 * t, ang100 = 1.00 * t;
+            double ang70 = cfg.hh_kr1 * t, ang100 = cfg.hh_kr2 * t;
             std::complex<double> e70(std::cos(ang70), std::sin(ang70));
             std::complex<double> e100(std::cos(ang100), std::sin(ang100));
 #ifdef _OPENMP
@@ -1883,6 +1978,7 @@ static int run_simulation(const SimConfig& cfg) {
     os << "{\n"
        << "  \"family\": \"" << cfg.family << "\",\n"
        << "  \"index_matched\": " << (cfg.index_matched ? "true" : "false") << ",\n"
+       << "  \"boundary_matched_only\": " << (cfg.boundary_matched_only ? "true" : "false") << ",\n"
        << "  \"seed\": " << cfg.seed << ",\n"
        << "  \"Lz_slab\": " << (Nz_slab * dx) << ",\n"
        << "  \"Lx\": " << (Nx * dx) << ",\n"
@@ -1892,8 +1988,14 @@ static int run_simulation(const SimConfig& cfg) {
        << "  \"steps\": " << cfg.steps << ",\n"
        << "  \"t_max\": " << t_max << ",\n"
        << "  \"t_cut_spec\": " << t_cut_spec << ",\n"
+       << "  \"kr_center\": " << cfg.kr_center << ",\n"
+       << "  \"kr_sigma\": " << cfg.kr_sigma << ",\n"
+       << "  \"hh_kr1\": " << cfg.hh_kr1 << ",\n"
+       << "  \"hh_kr2\": " << cfg.hh_kr2 << ",\n"
        << "  \"n_grain\": " << cfg.n_grain << ",\n"
        << "  \"eps_bg\": " << eps_bg << ",\n"
+       << "  \"eps_ext\": " << eps_ext << ",\n"
+       << "  \"eps_gap\": " << eps_gap << ",\n"
        << "  \"packing\": {\n"
        << "    \"rho_target\": " << pstat.rho_target << ",\n"
        << "    \"rho_box\": " << pstat.rho_box << ",\n"
@@ -1926,7 +2028,14 @@ static int run_simulation(const SimConfig& cfg) {
        << "    \"min_gap_to_mon_t\": " << ga.min_gap_to_mon_t << ",\n"
        << "    \"n_diel_mon_r\": " << ga.n_diel_mon_r << ",\n"
        << "    \"n_diel_src\": " << ga.n_diel_src << ",\n"
-       << "    \"n_diel_mon_t\": " << ga.n_diel_mon_t << "\n"
+       << "    \"n_diel_mon_t\": " << ga.n_diel_mon_t << ",\n"
+       << "    \"eps_ext\": " << ga.eps_ext << ",\n"
+       << "    \"eps_gap\": " << ga.eps_gap << ",\n"
+       << "    \"boundary_matched_only\": " << (ga.boundary_matched_only ? "true" : "false") << ",\n"
+       << "    \"n_interior_gap_pure_cells\": " << ga.n_interior_gap_pure_cells << ",\n"
+       << "    \"n_interior_gap_bad_cells\": " << ga.n_interior_gap_bad_cells << ",\n"
+       << "    \"interior_gap_eps_min\": " << ga.interior_gap_eps_min << ",\n"
+       << "    \"interior_gap_eps_max\": " << ga.interior_gap_eps_max << "\n"
        << "  },\n"
        << "  \"transport\": {\n"
        << "    \"peak_T\": " << peak_T << ",\n"
@@ -2010,6 +2119,14 @@ int main(int argc, char** argv) {
         else if (a == "--packonly") cfg.packonly = true;
         else if (a == "--laminate") cfg.laminate_test = true;
         else if (a == "--index_matched") cfg.index_matched = true;
+        else if (a == "--boundary_matched_only") cfg.boundary_matched_only = true;
+        else if (a == "--eps_ext" && i + 1 < argc) cfg.eps_ext_override = std::stod(argv[++i]);
+        else if (a == "--kr_center" && i + 1 < argc) cfg.kr_center = std::stod(argv[++i]);
+        else if (a == "--kr_sigma" && i + 1 < argc) cfg.kr_sigma = std::stod(argv[++i]);
+        else if (a == "--kr_min" && i + 1 < argc) cfg.kr_min = std::stod(argv[++i]);
+        else if (a == "--kr_max" && i + 1 < argc) cfg.kr_max = std::stod(argv[++i]);
+        else if (a == "--hh_kr1" && i + 1 < argc) cfg.hh_kr1 = std::stod(argv[++i]);
+        else if (a == "--hh_kr2" && i + 1 < argc) cfg.hh_kr2 = std::stod(argv[++i]);
         else if (a == "--family" && i + 1 < argc) cfg.family = argv[++i];
         else if (a == "--Lz" && i + 1 < argc) cfg.Lz_slab = std::stod(argv[++i]);
         else if (a == "--dx_inv" && i + 1 < argc) cfg.dx_inv = std::stod(argv[++i]);

@@ -17,15 +17,17 @@ Checks:
   4. Source audit invariants (Zenodo 20937859 / arXiv:2605.25098 derived stats):
      Fig1.ply 9,000-grain morphology, 142/141 spacing histogram identity,
      thickness D(t) slopes, and Poisson g=0.35 peak-merging <r_tilde> bias.
-  5. Full-wave 3D vector Maxwell FDTD passive-sponge v3 Slurm benchmark invariants:
-     exact run counts, zero Theorem 1 violations across all 3 decompositions per
-     run, exact discrete HH div/orth machine-zero residuals, zero non-overlap
-     violations across all 62 non-overlapping runs, zero dielectric cells on TFSF
-     source and reflection/transmission monitor planes, vacuum T=1/R=0 and
-     laminate T+R=1 energy conservation, |T+R+U_rem-1| < 1e-4 across all 71 runs,
-     matched grain-list hashes across dx=1/6 and dx=1/12 meshes, tight < 3% mesh
-     convergence on T_flux and R_flux, and strictly resolved pairwise orderings
-     exceeding both seed (2*SE) and mesh uncertainty.
+  5. Full-wave 3D vector Maxwell FDTD passive-sponge v4 Slurm benchmark invariants
+     (92 runs = 72 primary across 8 ensembles + 4 deep + 6 mesh-pair + 3 n_ext=1.87
+     sensitivity + 7 low-kr_eq [0.25, 0.65] supplement):
+     exact run counts, zero Theorem 1 violations across all 276 decompositions,
+     exact discrete HH div/orth machine-zero residuals, zero non-overlap
+     violations, zero dielectric cells on source/monitor planes, pure air gap
+     permittivity (eps_gap = 1.0, 0 bad cells) inside all 15 boundary_matched_only
+     slabs, explicit separation of true boundary-matched vs low-contrast bg=4.52
+     controls, reference-radius conversion kr_circ [0.62, 0.78] -> kr_eq [0.359, 0.452],
+     |T+R+U_rem-1| < 1e-4 across all 92 runs, hash-matched < 3% mesh convergence
+     across all 3 pairs, and strictly resolved pairwise orderings.
   6. Fresh C++17 compile + deterministic --selftest of geom_maxwell3d.cpp.
   7. SHA-256 manifest verification (unless --skip-manifest).
 """
@@ -205,11 +207,25 @@ def check_theorem3(an: dict) -> None:
     qmax = arb(t3["percus_yevick_S"]["0.44"]["q_max_d"])
     smax = arb(t3["percus_yevick_S"]["0.44"]["S_max"])
     require(abs(py_S(qmax, eta) - smax) < arb("1e-12"), "T3 PY peak value")
-    # Sign crossover check at n_eff = 1.87: kr=0.70 > 4, kr=1.00 < 1.
+    # Reference-radius conversion check: arXiv:2605.25098 defines r as circumscribing radius r_circ!
+    conv = t3["reference_radius_conversion"]
+    ratio_r = arb(conv["r_eq_over_r_circ_fig1"])
+    require(arb("0.55") < ratio_r < arb("0.60"), "T3 r_eq/r_circ range")
+    lo_eq, hi_eq = arb(conv["kr_eq_window"][0]), arb(conv["kr_eq_window"][1])
+    require(abs(lo_eq - arb("0.62") * ratio_r) < arb("1e-4"), "T3 kr_eq low conversion")
+    require(abs(hi_eq - arb("0.78") * ratio_r) < arb("1e-4"), "T3 kr_eq high conversion")
+    require(arb("0.35") < lo_eq < arb("0.37") and arb("0.44") < hi_eq < arb("0.46"), "T3 kr_eq window [0.36, 0.45]")
+    # Check converted kr_eq values exist in sro_transport_mie_n3 and strongly suppress transport!
     rows = [r for r in t3["sro_transport_mie_n3"] if r["n_eff"] == "1.87"]
+    for kr_c in ("0.36", "0.41", "0.45", "0.58"):
+        rc = [r for r in rows if r["kr"] == kr_c]
+        require(len(rc) == 1, f"T3 missing converted kr_eq={kr_c}")
+        if kr_c in ("0.36", "0.41", "0.45"):
+            require(float(rc[0]["lstar_PY044_over_Poisson"]) > 18.0, f"T3 strong low-kr_eq suppression at {kr_c}")
+    # Sign crossover check at n_eff = 1.87 (in kr_eq units): kr_eq=0.70 > 4, kr_eq=1.00 < 1.
     r070 = [r for r in rows if r["kr"] == "0.70"][0]
     r100 = [r for r in rows if r["kr"] == "1.00"][0]
-    require(float(r070["lstar_PY044_over_Poisson"]) > 6.0, "T3 low-kr suppression")
+    require(float(r070["lstar_PY044_over_Poisson"]) > 6.0, "T3 low-kr_eq suppression")
     require(float(r100["lstar_PY044_over_Poisson"]) < 1.0, "T3 MD-band enhancement")
     require(float(r100["lstar_PYgap_over_Poisson"]) < 0.90, "T3 gap-enforced enhancement")
     # Zhu-Pine-Weitz Fresnel audit at n_eff=1.87: discriminant at kL=16, kl*_uncorr=1.21 is < 0!
@@ -243,8 +259,8 @@ def check_source_audit(au: dict) -> None:
 
 
 def check_slurm_benchmarks(sb: dict) -> None:
-    require(sb.get("solver_version") == "v3_physical_slab_signed_flux_passive_sponge", "slurm solver version v3")
-    for st_key in ("selftest", "selftest_matched", "selftest_dx12"):
+    require(sb.get("solver_version") == "v4_true_boundary_matched_and_lowkr_r2", "slurm solver version v4")
+    for st_key in ("selftest", "selftest_matched", "selftest_dx12", "selftest_v4"):
         st = sb[st_key]
         require(st["cpml_reflection_ratio"] < 1e-12, f"slurm {st_key} sponge reflection")
         require(st["tfsf_back_leak_ratio"] < 1e-12, f"slurm {st_key} TFSF leakage")
@@ -256,8 +272,9 @@ def check_slurm_benchmarks(sb: dict) -> None:
     lam = sb["laminate_control"]["transport"]
     require(abs(lam["T_plus_R"] - 1.0) < 1e-7, "slurm laminate T+R == 1")
     require(abs(lam["energy_balance_err"]) < 1e-7, "slurm laminate energy balance")
+    require(sb["total_simulation_files"] == 92, "slurm 92 total runs")
     require(sb["theorem1_bound_violations"] == 0, "slurm T1 violations == 0")
-    require(sb["non_overlap_violations_total"] == 0, "slurm zero non-overlap violations across all 62 runs")
+    require(sb["non_overlap_violations_total"] == 0, "slurm zero non-overlap violations")
     require(sb["hh_max_div_ET_rel"] < 1e-11, "slurm HH max div")
     require(sb["hh_max_orth_LT_rel"] < 1e-11, "slurm HH max orth")
     ga = sb["geometry_audit"]
@@ -265,22 +282,41 @@ def check_slurm_benchmarks(sb: dict) -> None:
     require(ga["min_gap_to_src"] >= 1.5, "slurm pure bg gap to source")
     require(ga["min_gap_to_mon_t"] >= 1.5, "slurm pure bg gap to T monitor")
     require(ga["min_gap_to_mon_r"] >= 2.5, "slurm pure bg gap to R monitor")
+    require(ga["boundary_matched_runs_checked"] == 15, "slurm 15 boundary_matched_only runs checked")
+    require(ga["boundary_matched_interior_gap_bad_cells"] == 0, "slurm 0 bad interior gap cells")
+    require(abs(ga["boundary_matched_interior_gap_eps_min"] - 1.0) < 1e-12, "slurm interior gap eps min == 1.0")
+    require(abs(ga["boundary_matched_interior_gap_eps_max"] - 1.0) < 1e-12, "slurm interior gap eps max == 1.0")
     ea = sb["energy_conservation_audit"]
-    require(ea["max_abs_energy_balance_err"] < 1e-4, "slurm energy balance err < 1e-4 across all 71 runs")
+    require(ea["max_abs_energy_balance_err"] < 1e-4, "slurm energy balance err < 1e-4 across all 92 runs")
     require(0.99 <= ea["T_plus_R_min_all"] and ea["T_plus_R_max_all"] <= 1.0001, "slurm T+R in [0.99, 1.0001]")
-    require(sb["primary_runs"] == 63, "slurm 63 primary runs")
+    # Reference-radius coverage metadata check!
+    rc = sb["reference_radius_conversion"]
+    require(rc["primary_72_covers_reference_window"] is False, "primary 72 runs must disclose they do not cover [0.359, 0.452]")
+    require(rc["lowkr_7_covers_reference_window"] is True, "lowkr 7 runs cover [0.359, 0.452]")
+    require(0.35 <= rc["kr_eq_window"][0] <= 0.37 and 0.44 <= rc["kr_eq_window"][1] <= 0.46, "converted kr_eq window")
+    require(sb["primary_runs"] == 72, "slurm 72 primary runs")
     require(sb["deep_runs"] == 4, "slurm 4 deep runs")
-    require(sb["mesh_pair_runs"] == 4, "slurm 4 mesh-pair runs")
-    require(len(sb["family_summary"]) == 7, "slurm 7 families")
+    require(sb["mesh_pair_runs"] == 6, "slurm 6 mesh-pair runs")
+    require(sb["n187_sensitivity_runs"] == 3, "slurm 3 n_ext=1.87 sensitivity runs")
+    require(sb["lowkr_supplement_runs"] == 7, "slurm 7 low-kr_eq supplement runs")
+    require(len(sb["family_summary"]) == 8, "slurm 8 families")
+    fs = sb["family_summary"]
+    # Explicit permittivity separation checks (anti-confounding regression!).
+    require(abs(fs["grf_irregular_matched_slab"]["eps_ext"] - 4.52) < 1e-9 and abs(fs["grf_irregular_matched_slab"]["eps_gap"] - 1.0) < 1e-9, "true matched_slab must have eps_ext=4.52, eps_gap=1.0")
+    require(fs["grf_irregular_matched_slab"]["boundary_matched_only"] is True, "true matched_slab flag")
+    require(abs(fs["grf_irregular_low_contrast_bg452"]["eps_ext"] - 4.52) < 1e-9 and abs(fs["grf_irregular_low_contrast_bg452"]["eps_gap"] - 4.52) < 1e-9, "low_contrast must have eps_ext=eps_gap=4.52")
     # Recompute family means, slopes, and energy balance independently from compact records!
     recs = sb["all_primary_records_compact"]
-    require(len(recs) == 63, "slurm 63 compact records")
+    require(len(recs) == 72, "slurm 72 compact records")
     for r in recs:
         require(r["n_diel_mon_r"] == 0 and r["n_diel_src"] == 0 and r["n_diel_mon_t"] == 0, f"diel on plane {r['tag']}")
+        require(r["n_interior_gap_bad"] == 0, f"interior gap bad {r['tag']}")
         require(r["ov_viol"] == 0, f"overlap violation {r['tag']}")
         require(abs((r["T_flux"] + r["R_flux"] + r["U_rem_frac"]) - 1.0) < 1e-4, f"ebal {r['tag']}")
         require(abs(r["T_plus_R"] - (r["T_flux"] + r["R_flux"])) < 1e-6, f"T+R sum {r['tag']}")
-    for fam, fdata in sb["family_summary"].items():
+        if r["family"] == "grf_irregular_matched_slab":
+            require(abs(r["eps_gap"] - 1.0) < 1e-9 and abs(r["eps_ext"] - 4.52) < 1e-9, f"gap eps regression {r['tag']}")
+    for fam, fdata in fs.items():
         sub = [r for r in recs if r["family"] == fam]
         require(len(sub) == 9, f"slurm family {fam} count")
         for r in sub:
@@ -300,21 +336,21 @@ def check_slurm_benchmarks(sb: dict) -> None:
         ys = np.log(np.maximum(1e-30, np.array([r["T_flux"] for r in sub], dtype=np.float64)))
         sl = float(np.polyfit(xs, ys, 1)[0])
         require(abs(sl - fdata["size_scaling_T_flux"]["dlnT_dLz"]) < 1e-5, f"slurm dlnT/dLz {fam}")
-    # Strictly resolved physical ordering checks (exceeding BOTH 2*SE seed AND max |dx=1/6-1/12| mesh uncertainty):
-    fs = sb["family_summary"]
+    # Strictly resolved physical ordering checks (exceeding BOTH 2*SE seed AND max |dx=1/6-1/12| mesh uncertainty across 3 pairs):
     pa = sb["pairwise_uncertainty_audit"]
-    require(fs["overlap_sphere"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_touch"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_gap"]["pooled"]["T_flux"]["mean"] < fs["grf_irregular_matched"]["pooled"]["T_flux"]["mean"], "slurm T_flux resolved order")
-    require(fs["grf_irregular_matched"]["pooled"]["R_flux"]["mean"] < fs["hard_sphere_gap"]["pooled"]["R_flux"]["mean"] < fs["hard_sphere_touch"]["pooled"]["R_flux"]["mean"] < fs["overlap_sphere"]["pooled"]["R_flux"]["mean"], "slurm R_flux resolved order")
-    require(fs["grf_irregular_matched"]["pooled"]["m070_fL_eps"]["mean"] < fs["overlap_sphere"]["pooled"]["m070_fL_eps"]["mean"] < fs["grf_irregular"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_touch"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_gap"]["pooled"]["m070_fL_eps"]["mean"], "slurm fL_eps resolved order")
-    require(fs["grf_irregular_matched"]["pooled"]["m070_fL_bare"]["mean"] < 0.05, "slurm matched BC collapses fL")
-    require(fs["grf_irregular"]["pooled"]["m070_fL_bare"]["mean"] > 8.0 * fs["grf_irregular_matched"]["pooled"]["m070_fL_bare"]["mean"], "slurm vacuum vs matched fL ratio")
+    require(fs["grf_irregular_matched_slab"]["pooled"]["T_flux"]["mean"] < fs["grf_irregular"]["pooled"]["T_flux"]["mean"] < fs["grf_irregular_low_contrast_bg452"]["pooled"]["T_flux"]["mean"], "true matched_slab lowers T below air while low_contrast raises T")
+    require(fs["grf_irregular_matched_slab"]["pooled"]["m070_fL_bare"]["mean"] > 0.25, "true matched_slab preserves high f_L")
+    require(fs["grf_irregular_low_contrast_bg452"]["pooled"]["m070_fL_bare"]["mean"] < 0.05, "low_contrast bg=4.52 collapses f_L")
+    require(fs["overlap_sphere"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_touch"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_gap"]["pooled"]["T_flux"]["mean"] < fs["grf_irregular_low_contrast_bg452"]["pooled"]["T_flux"]["mean"], "slurm T_flux resolved order")
+    require(fs["grf_irregular_low_contrast_bg452"]["pooled"]["m070_fL_eps"]["mean"] < fs["grf_irregular_matched_slab"]["pooled"]["m070_fL_eps"]["mean"] < fs["grf_irregular"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_touch"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_gap"]["pooled"]["m070_fL_eps"]["mean"], "slurm fL_eps resolved order")
     for label, mlist in [
-        ("non_overlapping_boundaries", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
-        ("widened_min_gap_016r", ("T_flux", "R_flux", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
+        ("non_overlapping_boundaries", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio", "D_early_uncorr")),
+        ("widened_min_gap_016r", ("T_flux", "R_flux", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio", "D_early_uncorr")),
         ("prolate_2_1_1_shape", ("trans_crosspol_ratio",)),
         ("grf_irregular_shape", ("m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
         ("lattice_jittered_sro", ("m070_fL_diel", "trans_crosspol_ratio")),
-        ("vacuum_vs_index_matched_bc", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio", "p99_over_p10", "D_early_uncorr")),
+        ("true_slab_boundary_matched_bc", ("T_flux", "R_flux", "m070_fL_eps", "trans_crosspol_ratio", "D_early_uncorr", "D_late_uncorr", "T_tail_end_over_peak")),
+        ("internal_gap_contrast_collapse", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio", "p99_over_p10", "D_late_uncorr")),
     ]:
         for mk in mlist:
             require(pa[label]["metrics"][mk]["resolved_ordering"], f"unresolved claimed ordering {label}.{mk}")
@@ -322,8 +358,14 @@ def check_slurm_benchmarks(sb: dict) -> None:
     for dr in sb["deep_late_time_runs"]:
         require(dr["T_tail_end_over_peak"] < 1e-5, f"slurm deep decay {dr['family']}")
         require(abs(dr["energy_balance_err"]) < 1e-5, f"slurm deep ebal {dr['family']}")
-    # Mesh convergence checks: identical physical geometry (hash match) and tight < 3% T/R convergence!
-    require(len(sb["mesh_convergence"]) == 2, "slurm 2 mesh convergence pairs")
+    # Low-kr_eq supplement check: covers converted [0.359, 0.452] and conserves energy!
+    lk = sb["lowkr_supplement_records"]
+    require(len(lk) == 7, "slurm 7 low-kr_eq runs")
+    for r in lk:
+        require(r["kr_range"][0] <= 0.359 and r["kr_range"][1] >= 0.452, f"lowkr range miss {r['tag']}")
+        require(abs(r["energy_balance_err"]) < 1e-4, f"lowkr ebal {r['tag']}")
+    # Mesh convergence checks across ALL 3 pairs: hash match and < 3% T/R convergence!
+    require(len(sb["mesh_convergence"]) == 3, "slurm 3 mesh convergence pairs")
     for mc in sb["mesh_convergence"]:
         require(mc["grain_list_hash_match"], f"mesh hash mismatch {mc['family']}")
         require(mc["n_grains_slab_coarse"] == mc["n_grains_slab_fine"], f"mesh N_slab mismatch {mc['family']}")

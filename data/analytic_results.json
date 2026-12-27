@@ -77,6 +77,17 @@
     },
     "mie_scan_n3": [
       {
+        "kr": "0.3600000000",
+        "Q_sca": "0.02619098455911708",
+        "g_asym": "0.05584415520441044",
+        "Q_tr": "0.02472837115244143",
+        "unitarity_err": "[+/- 3.62e-80]",
+        "a1_abs2": "0.00056430084550997",
+        "b1_abs2": "1.3853607373655e-6",
+        "a2_abs2": "2.3418829967735e-8",
+        "b2_abs2": "1.6944461291407e-11"
+      },
+      {
         "kr": "0.4000000000",
         "Q_sca": "0.04088247101125354",
         "g_asym": "0.06956521564937125",
@@ -88,6 +99,28 @@
         "b2_abs2": "7.5333238616560e-11"
       },
       {
+        "kr": "0.4100000000",
+        "Q_sca": "0.04541488497863112",
+        "g_asym": "0.07327457107366239",
+        "Q_tr": "0.04208712876146222",
+        "unitarity_err": "[+/- 5.36e-80]",
+        "a1_abs2": "0.0012668147056656",
+        "b1_abs2": "5.4157055652119e-6",
+        "a2_abs2": "8.5860584645683e-8",
+        "b2_abs2": "1.0693383838688e-10"
+      },
+      {
+        "kr": "0.4500000000",
+        "Q_sca": "0.06771526051293832",
+        "g_asym": "0.08931056000209798",
+        "Q_tr": "0.06166757267583984",
+        "unitarity_err": "[+/- 5.94e-80]",
+        "a1_abs2": "0.0022704377838752",
+        "b1_abs2": "1.4588892273493e-5",
+        "a2_abs2": "2.1760994307423e-7",
+        "b2_abs2": "4.0156425046948e-10"
+      },
+      {
         "kr": "0.5000000000",
         "Q_sca": "0.1071643032802003",
         "g_asym": "0.1123227170627615",
@@ -97,6 +130,17 @@
         "b1_abs2": "4.5760858068229e-5",
         "a2_abs2": "6.2357261741197e-7",
         "b2_abs2": "1.8061487147967e-9"
+      },
+      {
+        "kr": "0.5800000000",
+        "Q_sca": "0.2079282445405911",
+        "g_asym": "0.1575257897986143",
+        "Q_tr": "0.1751741835978951",
+        "unitarity_err": "[+/- 1.60e-79]",
+        "a1_abs2": "0.011410238488727",
+        "b1_abs2": "0.00024299556313083",
+        "a2_abs2": "2.7501862184324e-6",
+        "b2_abs2": "1.5247188988420e-8"
       },
       {
         "kr": "0.6200000000",
@@ -404,6 +448,38 @@
     "sro_transport_mie_n3": [
       {
         "n_eff": "1.0",
+        "kr": "0.36",
+        "2keff_d": "1.440000000",
+        "lstar_PY044_over_Poisson": "32.2915317012",
+        "lstar_PYgap_over_Poisson": "101.940385036",
+        "lstar_PYgap_over_PY044": "3.15687673100"
+      },
+      {
+        "n_eff": "1.0",
+        "kr": "0.41",
+        "2keff_d": "1.640000000",
+        "lstar_PY044_over_Poisson": "31.2942957573",
+        "lstar_PYgap_over_Poisson": "99.0072222169",
+        "lstar_PYgap_over_PY044": "3.16374661327"
+      },
+      {
+        "n_eff": "1.0",
+        "kr": "0.45",
+        "2keff_d": "1.800000000",
+        "lstar_PY044_over_Poisson": "30.4364620101",
+        "lstar_PYgap_over_Poisson": "96.4813408816",
+        "lstar_PYgap_over_PY044": "3.16992628282"
+      },
+      {
+        "n_eff": "1.0",
+        "kr": "0.58",
+        "2keff_d": "2.320000000",
+        "lstar_PY044_over_Poisson": "27.4048602950",
+        "lstar_PYgap_over_Poisson": "87.5346283913",
+        "lstar_PYgap_over_PY044": "3.19412788276"
+      },
+      {
+        "n_eff": "1.0",
         "kr": "0.62",
         "2keff_d": "2.480000000",
         "lstar_PY044_over_Poisson": "26.4463198793",
@@ -444,6 +520,38 @@
       },
       {
         "n_eff": "1.7146",
+        "kr": "0.36",
+        "2keff_d": "2.469024000",
+        "lstar_PY044_over_Poisson": "25.9378598980",
+        "lstar_PYgap_over_Poisson": "83.1788972199",
+        "lstar_PYgap_over_PY044": "3.20685274525"
+      },
+      {
+        "n_eff": "1.7146",
+        "kr": "0.41",
+        "2keff_d": "2.811944000",
+        "lstar_PY044_over_Poisson": "23.4552223608",
+        "lstar_PYgap_over_Poisson": "75.7968372509",
+        "lstar_PYgap_over_PY044": "3.23155483606"
+      },
+      {
+        "n_eff": "1.7146",
+        "kr": "0.45",
+        "2keff_d": "3.086280000",
+        "lstar_PY044_over_Poisson": "21.4061656904",
+        "lstar_PYgap_over_Poisson": "69.6774736179",
+        "lstar_PYgap_over_PY044": "3.25501888689"
+      },
+      {
+        "n_eff": "1.7146",
+        "kr": "0.58",
+        "2keff_d": "3.977872000",
+        "lstar_PY044_over_Poisson": "14.7989491563",
+        "lstar_PYgap_over_Poisson": "49.7328126661",
+        "lstar_PYgap_over_PY044": "3.36056379010"
+      },
+      {
+        "n_eff": "1.7146",
         "kr": "0.62",
         "2keff_d": "4.252208000",
         "lstar_PY044_over_Poisson": "12.9085510942",
@@ -481,6 +589,38 @@
         "lstar_PY044_over_Poisson": "0.843938732497",
         "lstar_PYgap_over_Poisson": "0.680037222536",
         "lstar_PYgap_over_PY044": "0.805789800077"
+      },
+      {
+        "n_eff": "1.87",
+        "kr": "0.36",
+        "2keff_d": "2.692800000",
+        "lstar_PY044_over_Poisson": "24.2822520767",
+        "lstar_PYgap_over_Poisson": "78.2582292027",
+        "lstar_PYgap_over_PY044": "3.22285712855"
+      },
+      {
+        "n_eff": "1.87",
+        "kr": "0.41",
+        "2keff_d": "3.066800000",
+        "lstar_PY044_over_Poisson": "21.4751464029",
+        "lstar_PYgap_over_Poisson": "69.8807547349",
+        "lstar_PYgap_over_PY044": "3.25402925893"
+      },
+      {
+        "n_eff": "1.87",
+        "kr": "0.45",
+        "2keff_d": "3.366000000",
+        "lstar_PY044_over_Poisson": "19.1898893974",
+        "lstar_PYgap_over_Poisson": "63.0219291578",
+        "lstar_PYgap_over_PY044": "3.28412154196"
+      },
+      {
+        "n_eff": "1.87",
+        "kr": "0.58",
+        "2keff_d": "4.338400000",
+        "lstar_PY044_over_Poisson": "12.0584196594",
+        "lstar_PYgap_over_Poisson": "41.3008077057",
+        "lstar_PYgap_over_PY044": "3.42505974020"
       },
       {
         "n_eff": "1.87",
@@ -584,6 +724,21 @@
         "kl_true_XL32": "no_real_root",
         "kl_true_XL100p5": "1.841019577"
       }
-    ]
+    ],
+    "reference_radius_conversion": {
+      "source_r_definition": "circumscribing sphere radius r_circ (arXiv:2605.25098 line 142)",
+      "r_eq_over_r_circ_fig1": "0.579378",
+      "kr_circ_window": [
+        "0.62",
+        "0.78"
+      ],
+      "kr_eq_window": [
+        "0.359214",
+        "0.451915"
+      ],
+      "kr_circ_center_100_as_kr_eq": "0.579378",
+      "kL_16_at_kr_circ_070": "11.2000",
+      "note": "Primary 72 FDTD runs probe kr_eq in [0.45, 1.35] and do NOT cover [0.359, 0.452]; supplementary low-kr_eq runs probe [0.25, 0.65]."
+    }
   }
 }

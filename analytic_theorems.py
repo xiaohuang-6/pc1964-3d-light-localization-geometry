@@ -395,9 +395,9 @@ def theorem2_mie_shape_gap() -> dict:
             "residual": str(res),
         }
 
-    # Mie scan across kr = 0.40 .. 1.60.
+    # Mie scan across kr_eq = 0.36 .. 1.60 (including converted arXiv:2605.25098 window [0.36, 0.45] and pulse center 0.58!).
     mie_scan = []
-    for kr_100 in [40, 50, 62, 70, 78, 90, 100, 101, 110, 120, 135, 146, 150, 160]:
+    for kr_100 in [36, 40, 41, 45, 50, 58, 62, 70, 78, 90, 100, 101, 110, 120, 135, 146, 150, 160]:
         mie_scan.append(mie_q_metrics(arb(kr_100) / 100, arb(3), lmax=8))
 
     # Exact prolate spheroid depolarization factors & cross-polarization ratio.
@@ -600,7 +600,7 @@ def theorem3_sro_and_extrapolation() -> dict:
     sro_transport = []
     for n_eff_str in ["1.0", "1.7146", "1.87"]:
         n_eff = arb(n_eff_str)
-        for kr_str in ["0.62", "0.70", "0.78", "1.00", "1.20"]:
+        for kr_str in ["0.36", "0.41", "0.45", "0.58", "0.62", "0.70", "0.78", "1.00", "1.20"]:
             kr = arb(kr_str)
             i_poi = arb(0)
             i_py = arb(0)
@@ -720,10 +720,22 @@ def theorem3_sro_and_extrapolation() -> dict:
 
     # Check exact arithmetic of Zhu-Pine-Weitz self-consistency discriminant threshold!
     # Discriminant >= 0 iff 4 * u * (2 * ze_r / XL) <= 1, i.e. kl*_uncorr <= XL / (8 z_e/l*)!
+    # Explicit conversion of arXiv:2605.25098 size parameter (defined using circumscribing radius r_circ)
+    # to volume-equivalent radius r_eq using Fig1.ply measured ratio r_eq / r_circ = 0.579378.
+    r_ratio = arb("0.579378")
     return {
         "percus_yevick_S": results_eta,
         "sro_transport_mie_n3": sro_transport,
         "fresnel_extrapolation_audit": fresnel_table,
+        "reference_radius_conversion": {
+            "source_r_definition": "circumscribing sphere radius r_circ (arXiv:2605.25098 line 142)",
+            "r_eq_over_r_circ_fig1": arb_str(r_ratio, 6),
+            "kr_circ_window": ["0.62", "0.78"],
+            "kr_eq_window": [arb_str(arb("0.62") * r_ratio, 6), arb_str(arb("0.78") * r_ratio, 6)],
+            "kr_circ_center_100_as_kr_eq": arb_str(arb("1.00") * r_ratio, 6),
+            "kL_16_at_kr_circ_070": arb_str(arb("0.70") * arb(16), 6),
+            "note": "Primary 72 FDTD runs probe kr_eq in [0.45, 1.35] and do NOT cover [0.359, 0.452]; supplementary low-kr_eq runs probe [0.25, 0.65].",
+        },
     }
 
 
