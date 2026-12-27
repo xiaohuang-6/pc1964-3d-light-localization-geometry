@@ -17,11 +17,15 @@ Checks:
   4. Source audit invariants (Zenodo 20937859 / arXiv:2605.25098 derived stats):
      Fig1.ply 9,000-grain morphology, 142/141 spacing histogram identity,
      thickness D(t) slopes, and Poisson g=0.35 peak-merging <r_tilde> bias.
-  5. Full-wave 3D vector Maxwell FDTD/CPML Slurm benchmark invariants:
+  5. Full-wave 3D vector Maxwell FDTD passive-sponge v3 Slurm benchmark invariants:
      exact run counts, zero Theorem 1 violations across all 3 decompositions per
      run, exact discrete HH div/orth machine-zero residuals, zero non-overlap
-     violations, CPML/TFSF accuracy, matched rho_box, recomputed family means
-     and size-scaling slopes, mesh-convergence bounds.
+     violations across all 62 non-overlapping runs, zero dielectric cells on TFSF
+     source and reflection/transmission monitor planes, vacuum T=1/R=0 and
+     laminate T+R=1 energy conservation, |T+R+U_rem-1| < 1e-4 across all 71 runs,
+     matched grain-list hashes across dx=1/6 and dx=1/12 meshes, tight < 3% mesh
+     convergence on T_flux and R_flux, and strictly resolved pairwise orderings
+     exceeding both seed (2*SE) and mesh uncertainty.
   6. Fresh C++17 compile + deterministic --selftest of geom_maxwell3d.cpp.
   7. SHA-256 manifest verification (unless --skip-manifest).
 """
@@ -239,55 +243,95 @@ def check_source_audit(au: dict) -> None:
 
 
 def check_slurm_benchmarks(sb: dict) -> None:
-    st = sb["selftest"]
-    require(st["cpml_reflection_ratio"] < 1e-12, "slurm passive sponge reflection")
-    require(st["tfsf_back_leak_ratio"] < 1e-12, "slurm TFSF leakage")
-    require(st["hh_rand_div_ET_rel"] < 1e-12, "slurm HH div residual")
-    require(st["hh_rand_orth_LT_rel"] < 1e-12, "slurm HH orth residual")
+    require(sb.get("solver_version") == "v3_physical_slab_signed_flux_passive_sponge", "slurm solver version v3")
+    for st_key in ("selftest", "selftest_matched", "selftest_dx12"):
+        st = sb[st_key]
+        require(st["cpml_reflection_ratio"] < 1e-12, f"slurm {st_key} sponge reflection")
+        require(st["tfsf_back_leak_ratio"] < 1e-12, f"slurm {st_key} TFSF leakage")
+        require(st["hh_rand_div_ET_rel"] < 1e-12, f"slurm {st_key} HH div residual")
+        require(st["hh_rand_orth_LT_rel"] < 1e-12, f"slurm {st_key} HH orth residual")
+        require(abs(st["vac_T_flux"] - 1.0) < 1e-10, f"slurm {st_key} vac_T_flux == 1")
+        require(abs(st["vac_R_flux"]) < 1e-10, f"slurm {st_key} vac_R_flux == 0")
+        require(abs(st["vac_energy_balance_err"]) < 1e-10, f"slurm {st_key} vac_energy_balance_err")
+    lam = sb["laminate_control"]["transport"]
+    require(abs(lam["T_plus_R"] - 1.0) < 1e-7, "slurm laminate T+R == 1")
+    require(abs(lam["energy_balance_err"]) < 1e-7, "slurm laminate energy balance")
     require(sb["theorem1_bound_violations"] == 0, "slurm T1 violations == 0")
-    require(sb["non_overlap_violations_total"] == 18, "slurm exact grazing non-overlap count (18 across 2 matched Lz=15 s303 copies)")
+    require(sb["non_overlap_violations_total"] == 0, "slurm zero non-overlap violations across all 62 runs")
     require(sb["hh_max_div_ET_rel"] < 1e-11, "slurm HH max div")
     require(sb["hh_max_orth_LT_rel"] < 1e-11, "slurm HH max orth")
+    ga = sb["geometry_audit"]
+    require(ga["diel_cells_on_src_or_monitors_total"] == 0, "slurm zero dielectric on src/monitors")
+    require(ga["min_gap_to_src"] >= 1.5, "slurm pure bg gap to source")
+    require(ga["min_gap_to_mon_t"] >= 1.5, "slurm pure bg gap to T monitor")
+    require(ga["min_gap_to_mon_r"] >= 2.5, "slurm pure bg gap to R monitor")
+    ea = sb["energy_conservation_audit"]
+    require(ea["max_abs_energy_balance_err"] < 1e-4, "slurm energy balance err < 1e-4 across all 71 runs")
+    require(0.99 <= ea["T_plus_R_min_all"] and ea["T_plus_R_max_all"] <= 1.0001, "slurm T+R in [0.99, 1.0001]")
     require(sb["primary_runs"] == 63, "slurm 63 primary runs")
     require(sb["deep_runs"] == 4, "slurm 4 deep runs")
     require(sb["mesh_pair_runs"] == 4, "slurm 4 mesh-pair runs")
     require(len(sb["family_summary"]) == 7, "slurm 7 families")
-    # Recompute family means independently from compact records to catch silent corruption!
+    # Recompute family means, slopes, and energy balance independently from compact records!
     recs = sb["all_primary_records_compact"]
     require(len(recs) == 63, "slurm 63 compact records")
+    for r in recs:
+        require(r["n_diel_mon_r"] == 0 and r["n_diel_src"] == 0 and r["n_diel_mon_t"] == 0, f"diel on plane {r['tag']}")
+        require(r["ov_viol"] == 0, f"overlap violation {r['tag']}")
+        require(abs((r["T_flux"] + r["R_flux"] + r["U_rem_frac"]) - 1.0) < 1e-4, f"ebal {r['tag']}")
+        require(abs(r["T_plus_R"] - (r["T_flux"] + r["R_flux"])) < 1e-6, f"T+R sum {r['tag']}")
     for fam, fdata in sb["family_summary"].items():
         sub = [r for r in recs if r["family"] == fam]
         require(len(sub) == 9, f"slurm family {fam} count")
         for r in sub:
             require(0.42 <= r["rho_box"] <= 0.46, f"slurm rho_box range {r['tag']}")
             require(0.0 <= r["fL_070"] <= 0.6400001, f"slurm fL_070 <= 0.64 {r['tag']}")
-        m_T = float(np.mean([r["T_int"] for r in sub]))
+        m_T = float(np.mean([r["T_flux"] for r in sub]))
+        m_R = float(np.mean([r["R_flux"] for r in sub]))
         m_fL = float(np.mean([r["fL_070"] for r in sub]))
+        m_fLe = float(np.mean([r["fLeps_070"] for r in sub]))
         m_xp = float(np.mean([r["crosspol_T"] for r in sub]))
-        require(abs(m_T - fdata["pooled"]["total_T_int"]["mean"]) < 1e-5, f"slurm mean T_int {fam}")
+        require(abs(m_T - fdata["pooled"]["T_flux"]["mean"]) < 1e-5, f"slurm mean T_flux {fam}")
+        require(abs(m_R - fdata["pooled"]["R_flux"]["mean"]) < 1e-5, f"slurm mean R_flux {fam}")
         require(abs(m_fL - fdata["pooled"]["m070_fL_bare"]["mean"]) < 1e-5, f"slurm mean fL_070 {fam}")
+        require(abs(m_fLe - fdata["pooled"]["m070_fL_eps"]["mean"]) < 1e-5, f"slurm mean fLeps_070 {fam}")
         require(abs(m_xp - fdata["pooled"]["trans_crosspol_ratio"]["mean"]) < 1e-5, f"slurm mean crosspol {fam}")
         xs = np.array([r["Lz"] for r in sub], dtype=np.float64)
-        ys = np.log(np.maximum(1e-30, np.array([r["T_int"] for r in sub], dtype=np.float64)))
+        ys = np.log(np.maximum(1e-30, np.array([r["T_flux"] for r in sub], dtype=np.float64)))
         sl = float(np.polyfit(xs, ys, 1)[0])
-        require(abs(sl - fdata["size_scaling_T_int"]["dlnT_dLz"]) < 1e-5, f"slurm dlnT/dLz {fam}")
-    # Key physical ordering checks directly answering PC-1964:
+        require(abs(sl - fdata["size_scaling_T_flux"]["dlnT_dLz"]) < 1e-5, f"slurm dlnT/dLz {fam}")
+    # Strictly resolved physical ordering checks (exceeding BOTH 2*SE seed AND max |dx=1/6-1/12| mesh uncertainty):
     fs = sb["family_summary"]
-    require(fs["hard_sphere_gap"]["pooled"]["m070_fL_bare"]["mean"] > fs["hard_sphere_touch"]["pooled"]["m070_fL_bare"]["mean"] > fs["overlap_sphere"]["pooled"]["m070_fL_bare"]["mean"], "slurm fL gap > touch > overlap")
+    pa = sb["pairwise_uncertainty_audit"]
+    require(fs["overlap_sphere"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_touch"]["pooled"]["T_flux"]["mean"] < fs["hard_sphere_gap"]["pooled"]["T_flux"]["mean"] < fs["grf_irregular_matched"]["pooled"]["T_flux"]["mean"], "slurm T_flux resolved order")
+    require(fs["grf_irregular_matched"]["pooled"]["R_flux"]["mean"] < fs["hard_sphere_gap"]["pooled"]["R_flux"]["mean"] < fs["hard_sphere_touch"]["pooled"]["R_flux"]["mean"] < fs["overlap_sphere"]["pooled"]["R_flux"]["mean"], "slurm R_flux resolved order")
+    require(fs["grf_irregular_matched"]["pooled"]["m070_fL_eps"]["mean"] < fs["overlap_sphere"]["pooled"]["m070_fL_eps"]["mean"] < fs["grf_irregular"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_touch"]["pooled"]["m070_fL_eps"]["mean"] < fs["hard_sphere_gap"]["pooled"]["m070_fL_eps"]["mean"], "slurm fL_eps resolved order")
     require(fs["grf_irregular_matched"]["pooled"]["m070_fL_bare"]["mean"] < 0.05, "slurm matched BC collapses fL")
-    require(fs["grf_irregular"]["pooled"]["m070_fL_bare"]["mean"] > 6.0 * fs["grf_irregular_matched"]["pooled"]["m070_fL_bare"]["mean"], "slurm vacuum vs matched fL ratio")
-    require(fs["hard_sphere_gap"]["pooled"]["spec_g_full"]["mean"] > fs["hard_sphere_touch"]["pooled"]["spec_g_full"]["mean"], "slurm gap exclusion increases g")
-    # Deep late-time passive stability (no growing modes; all decay > 1e4x).
+    require(fs["grf_irregular"]["pooled"]["m070_fL_bare"]["mean"] > 8.0 * fs["grf_irregular_matched"]["pooled"]["m070_fL_bare"]["mean"], "slurm vacuum vs matched fL ratio")
+    for label, mlist in [
+        ("non_overlapping_boundaries", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
+        ("widened_min_gap_016r", ("T_flux", "R_flux", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
+        ("prolate_2_1_1_shape", ("trans_crosspol_ratio",)),
+        ("grf_irregular_shape", ("m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio")),
+        ("lattice_jittered_sro", ("m070_fL_diel", "trans_crosspol_ratio")),
+        ("vacuum_vs_index_matched_bc", ("T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_diel", "trans_crosspol_ratio", "p99_over_p10", "D_early_uncorr")),
+    ]:
+        for mk in mlist:
+            require(pa[label]["metrics"][mk]["resolved_ordering"], f"unresolved claimed ordering {label}.{mk}")
+    # Deep late-time passive stability & energy conservation (all decay > 1e5x).
     for dr in sb["deep_late_time_runs"]:
-        require(dr["T_tail_end_over_peak"] < 1e-4, f"slurm deep decay {dr['family']}")
-    # Mesh convergence checks (exact values audited honestly).
+        require(dr["T_tail_end_over_peak"] < 1e-5, f"slurm deep decay {dr['family']}")
+        require(abs(dr["energy_balance_err"]) < 1e-5, f"slurm deep ebal {dr['family']}")
+    # Mesh convergence checks: identical physical geometry (hash match) and tight < 3% T/R convergence!
     require(len(sb["mesh_convergence"]) == 2, "slurm 2 mesh convergence pairs")
     for mc in sb["mesh_convergence"]:
+        require(mc["grain_list_hash_match"], f"mesh hash mismatch {mc['family']}")
+        require(mc["n_grains_slab_coarse"] == mc["n_grains_slab_fine"], f"mesh N_slab mismatch {mc['family']}")
+        require(mc["z_mon_r_rel_match"] and mc["z_src_rel_match"] and mc["z_mon_t_rel_match"], f"mesh monitor pos mismatch {mc['family']}")
+        require(mc["n_diel_src_mon_coarse"] == 0 and mc["n_diel_src_mon_fine"] == 0, f"mesh diel on plane {mc['family']}")
         require(0.0 <= mc["m070_fL_bare_fine"] <= 0.64, "slurm fine fL bound")
-        if mc["family"] == "hard_sphere_touch":
-            require(mc["T_int_rel_diff"] < 0.05, "slurm HS mesh T_int < 5%")
-        else:
-            require(mc["T_int_rel_diff"] < 1.30, "slurm GRF coarse-fine monitor proximity check")
+        require(mc["T_flux_rel_diff"] < 0.03, f"slurm mesh T_flux < 3% ({mc['family']}: {mc['T_flux_rel_diff']})")
+        require(mc["R_flux_rel_diff"] < 0.03, f"slurm mesh R_flux < 3% ({mc['family']}: {mc['R_flux_rel_diff']})")
     print("CHECK_SLURM_BENCHMARKS=PASS")
 
 
@@ -303,6 +347,9 @@ def check_cpp_selftest() -> None:
         d = json.loads(out)
         require(d["cpml_reflection_ratio"] < 1e-12, f"cpp selftest sponge: {d['cpml_reflection_ratio']}")
         require(d["tfsf_back_leak_ratio"] < 1e-12, f"cpp selftest TFSF: {d['tfsf_back_leak_ratio']}")
+        require(abs(d["vac_T_flux"] - 1.0) < 1e-10, f"cpp selftest vac_T_flux: {d['vac_T_flux']}")
+        require(abs(d["vac_R_flux"]) < 1e-10, f"cpp selftest vac_R_flux: {d['vac_R_flux']}")
+        require(abs(d["vac_energy_balance_err"]) < 1e-10, f"cpp selftest vac_ebal: {d['vac_energy_balance_err']}")
         require(d["hh_rand_div_ET_rel"] < 1e-12, f"cpp selftest HH div: {d['hh_rand_div_ET_rel']}")
         require(d["hh_rand_orth_LT_rel"] < 1e-12, f"cpp selftest HH orth: {d['hh_rand_orth_LT_rel']}")
         require(d["hh_laminate_fL_eps_tilde"] <= 0.64 + 1e-12, "cpp selftest laminate bound")

@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """
-Aggregate and statistically analyze all Slurm full-vector 3D Maxwell FDTD/CPML
-runs in work/runs/*.json for Physics Commons PC-1964.
+Aggregate and statistically analyze all Slurm full-vector 3D Maxwell FDTD
+passive-sponge v3 runs in work/runs_v3/*.json for Physics Commons PC-1964.
 
-Computes per-run and per-family diagnostics:
-  - Structural packing descriptors: rho_box, rho_slab_vox, mean_r_circ, Psi,
-    mean_nn_gap, frac_narrow_gap_01, S0_lowq, S_max, q_max_d, g_peak, ov_viol.
+Computes per-run, per-family, and pairwise diagnostics:
+  - Geometry audit: pure-background source/monitor assertions (0 dielectric cells),
+    physical dielectric z-extents, and exact grain-list hash match across dx=1/6
+    and dx=1/12 meshes.
+  - Signed normalized Poynting flux & energy conservation: F_inc, T_flux, R_flux,
+    T_plus_R, U_rem_frac, energy_balance_err = T_flux + R_flux + U_rem_frac - 1.
+  - Structural packing descriptors: rho_box, rho_slab_vox, rho_slab_total_equiv,
+    mean_r_circ, Psi, mean_nn_gap, frac_narrow_gap_01, S0_lowq, S_max, q_max_d,
+    g_peak, overlap_violations.
   - Transport diagnostics: D_early_uncorr, D_late_uncorr, slowdown_ratio,
-    beta_D_late, total_T_int(Lz), total_R_int, trans_crosspol_ratio.
+    beta_D_late, T_flux(Lz), R_flux, trans_crosspol_ratio.
   - Spectral diagnostics in kr in [0.60, 0.80] and [0.50, 1.25]:
-    Lorentzian peak count, mean FWHM, mean Thouless conductance <g> (filtered
-    above 1.3*dk), and unfolded-free consecutive spacing ratio <r_tilde>.
+    Lorentzian peak count, mean FWHM, mean Thouless conductance <g>,
+    and consecutive spacing ratio <r_tilde>.
   - Exact discrete Helmholtz-Hodge decomposition (snapshot, kr=0.70, kr=1.00):
     fL_bare, fL_eps, fL_eps_tilde, fL_air, fL_diel, crosspol_frac, IPR, IPR_eps,
-    div_ET_rel, orth_LT_rel, plus strict Theorem 1 bound check (0 violations!).
-  - Dark-channel peak-to-valley intensity contrast (p99/p10, p99/p05).
-  - Controlled pairwise effect sizes (diff, ratio, Welch t/SE) vs overlap_sphere
-    and hard_sphere_touch.
-  - Size-dependent attenuation slope d ln T_int / d Lz and mesh-convergence diff.
+    div_ET_rel, orth_LT_rel, plus strict Theorem 1 bound check (0 violations).
+  - Controlled pairwise uncertainty audit: compares every effect size against
+    BOTH seed uncertainty (2 * SE_diff, plus per-Lz/seed paired SE) AND mesh
+    uncertainty (max |dx=1/6 - dx=1/12| across hard_sphere_touch and grf_irregular),
+    flagging an ordering as resolved ONLY when it exceeds both.
 """
 from __future__ import annotations
 
@@ -30,7 +36,7 @@ from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
 
 WORK = Path(__file__).resolve().parent
-RUNS = WORK / "runs"
+RUNS = WORK / "runs_v3"
 OUT = WORK / "slurm_3d_benchmarks.json"
 
 FAMILIES = [
@@ -41,6 +47,22 @@ FAMILIES = [
     "grf_irregular",
     "jittered_sro",
     "grf_irregular_matched",
+]
+
+SPECIAL_FILES = {
+    "selftest.json",
+    "selftest_matched.json",
+    "selftest_dx12.json",
+    "laminate_Lz6_dx6.json",
+}
+
+PAIRWISE_CONTRASTS = [
+    ("hard_sphere_touch", "overlap_sphere", "non_overlapping_boundaries"),
+    ("hard_sphere_gap", "hard_sphere_touch", "widened_min_gap_016r"),
+    ("ellipsoid_2_1", "hard_sphere_touch", "prolate_2_1_1_shape"),
+    ("grf_irregular", "hard_sphere_touch", "grf_irregular_shape"),
+    ("jittered_sro", "hard_sphere_touch", "lattice_jittered_sro"),
+    ("grf_irregular", "grf_irregular_matched", "vacuum_vs_index_matched_bc"),
 ]
 
 
@@ -103,11 +125,43 @@ def analyze_spectrum(kr_arr: list[float], S_arr: list[float], lo: float, hi: flo
     }
 
 
+def ols_slope_with_se(xs: np.ndarray, ys: np.ndarray) -> dict:
+    n = len(xs)
+    sl, ic = np.polyfit(xs, ys, 1)
+    resid = ys - (sl * xs + ic)
+    sxx = float(np.sum((xs - np.mean(xs)) ** 2))
+    s2 = float(np.sum(resid ** 2)) / max(1, n - 2)
+    sl_se = math.sqrt(s2 / sxx) if sxx > 0 else 0.0
+    pl_sl, pl_ic = np.polyfit(np.log(xs), ys, 1)
+    return {
+        "dlnT_dLz": round(float(sl), 6),
+        "dlnT_dLz_se": round(float(sl_se), 6),
+        "attenuation_length_r_eq": round(float(-1.0 / sl), 5) if sl < -1e-9 else None,
+        "power_law_exponent_dlnT_dlnLz": round(float(pl_sl), 5),
+    }
+
+
 def main() -> None:
     if not RUNS.exists():
         raise SystemExit(f"Missing {RUNS}")
     selftest = json.loads((RUNS / "selftest.json").read_text())
-    files = sorted(p for p in RUNS.glob("*.json") if p.name != "selftest.json")
+    selftest_matched = json.loads((RUNS / "selftest_matched.json").read_text()) if (RUNS / "selftest_matched.json").exists() else None
+    selftest_dx12 = json.loads((RUNS / "selftest_dx12.json").read_text()) if (RUNS / "selftest_dx12.json").exists() else None
+    laminate_raw = json.loads((RUNS / "laminate_Lz6_dx6.json").read_text()) if (RUNS / "laminate_Lz6_dx6.json").exists() else None
+    laminate_ctrl = None
+    if laminate_raw is not None:
+        laminate_ctrl = {
+            "Lz": laminate_raw["Lz_slab"],
+            "dx": laminate_raw["dx"],
+            "rho_slab_vox": laminate_raw["packing"]["rho_slab_vox"],
+            "geometry": laminate_raw["geometry"],
+            "transport": {
+                k: laminate_raw["transport"][k]
+                for k in ("F_inc", "T_flux", "R_flux", "T_plus_R", "U_rem_frac", "energy_balance_err")
+            },
+        }
+
+    files = sorted(p for p in RUNS.glob("*.json") if p.name not in SPECIAL_FILES)
     print(f"Found {len(files)} simulation JSON files")
 
     primary = []
@@ -118,12 +172,21 @@ def main() -> None:
     hh_max_div = 0.0
     hh_max_orth = 0.0
     ov_violations_nonov = 0
+    diel_src_mon_total = 0
+    min_gap_src = 999.0
+    min_gap_mon_t = 999.0
+    min_gap_mon_r = 999.0
+    max_abs_ebal_err = 0.0
+    max_u_rem = 0.0
+    min_tpr = 999.0
+    max_tpr = -999.0
+    min_tpr_vacbg = 999.0
+    max_tpr_vacbg = -999.0
 
     for f in files:
         d = json.loads(f.read_text())
         spec_win = analyze_spectrum(d["spectrum_kr"], d["spectrum_S"], 0.60, 0.80)
         spec_full = analyze_spectrum(d["spectrum_kr"], d["spectrum_S"], 0.50, 1.25)
-        # Integrated spectral weight in [0.62, 0.78] vs [0.85, 1.15] (MD band redshift indicator!)
         k = np.asarray(d["spectrum_kr"])
         s = np.asarray(d["spectrum_S"])
         w_low = float(np.trapezoid(s[(k >= 0.62) & (k <= 0.78)], k[(k >= 0.62) & (k <= 0.78)]))
@@ -139,6 +202,22 @@ def main() -> None:
         if d["family"] != "overlap_sphere" and d["packing"]["overlap_violations"] > 0:
             ov_violations_nonov += int(d["packing"]["overlap_violations"])
 
+        g = d["geometry"]
+        diel_src_mon_total += int(g["n_diel_mon_r"] + g["n_diel_src"] + g["n_diel_mon_t"])
+        min_gap_src = min(min_gap_src, float(g["min_gap_to_src"]))
+        min_gap_mon_t = min(min_gap_mon_t, float(g["min_gap_to_mon_t"]))
+        min_gap_mon_r = min(min_gap_mon_r, float(g["min_gap_to_mon_r"]))
+
+        tr = d["transport"]
+        max_abs_ebal_err = max(max_abs_ebal_err, abs(float(tr["energy_balance_err"])))
+        max_u_rem = max(max_u_rem, float(tr["U_rem_frac"]))
+        tpr = float(tr["T_plus_R"])
+        min_tpr = min(min_tpr, tpr)
+        max_tpr = max(max_tpr, tpr)
+        if not d["index_matched"]:
+            min_tpr_vacbg = min(min_tpr_vacbg, tpr)
+            max_tpr_vacbg = max(max_tpr_vacbg, tpr)
+
         rec = {
             "tag": f.stem,
             "family": d["family"],
@@ -148,8 +227,9 @@ def main() -> None:
             "dx": d["dx"],
             "steps": d["steps"],
             "t_max": d["t_max"],
+            "geometry": g,
             "packing": d["packing"],
-            "transport": d["transport"],
+            "transport": tr,
             "contrast": d["contrast"],
             "hh_snapshot": d["hh_snapshot"],
             "hh_mode_070": d["hh_mode_070"],
@@ -165,11 +245,10 @@ def main() -> None:
         else:
             primary.append(rec)
 
-    # Family-level summaries (overall across Lz=9,12,15 and per-Lz).
     def agg_stats(rows: list[dict], fn) -> dict:
         vals = [float(fn(r)) for r in rows if fn(r) is not None and math.isfinite(float(fn(r)))]
         if not vals:
-            return {"n": 0, "mean": None, "se": None, "std": None}
+            return {"n": 0, "mean": None, "se": None, "std": None, "min": None, "max": None}
         a = np.asarray(vals, dtype=np.float64)
         std = float(a.std(ddof=1)) if len(a) > 1 else 0.0
         return {
@@ -177,25 +256,31 @@ def main() -> None:
             "mean": round(float(a.mean()), 6),
             "std": round(std, 6),
             "se": round(std / math.sqrt(len(a)), 6),
+            "min": round(float(a.min()), 6),
+            "max": round(float(a.max()), 6),
         }
 
-    fam_summary = {}
     metrics = {
         "rho_box": lambda r: r["packing"]["rho_box"],
         "rho_slab_vox": lambda r: r["packing"]["rho_slab_vox"],
+        "rho_slab_total_equiv": lambda r: r["geometry"]["rho_slab_total_equiv"],
         "mean_r_circ": lambda r: r["packing"]["mean_r_circ"],
         "mean_sphericity": lambda r: r["packing"]["mean_sphericity"],
         "mean_nn_gap": lambda r: r["packing"]["mean_nn_gap"],
         "frac_narrow_gap_01": lambda r: r["packing"]["frac_narrow_gap_01"],
         "S0_lowq": lambda r: r["packing"]["S0_lowq"],
         "S_max": lambda r: r["packing"]["S_max"],
-        "total_T_int": lambda r: r["transport"]["total_T_int"],
-        "total_R_int": lambda r: r["transport"]["total_R_int"],
+        "T_flux": lambda r: r["transport"]["T_flux"],
+        "R_flux": lambda r: r["transport"]["R_flux"],
+        "T_plus_R": lambda r: r["transport"]["T_plus_R"],
+        "U_rem_frac": lambda r: r["transport"]["U_rem_frac"],
+        "energy_balance_err": lambda r: r["transport"]["energy_balance_err"],
         "trans_crosspol_ratio": lambda r: r["transport"]["trans_crosspol_ratio"],
         "D_early_uncorr": lambda r: r["transport"]["D_early_uncorr"],
         "D_late_uncorr": lambda r: r["transport"]["D_late_uncorr"],
         "slowdown_ratio": lambda r: r["transport"]["slowdown_ratio_Dlate_over_Dearly"],
         "beta_D_late": lambda r: r["transport"]["beta_D_late"],
+        "T_tail_end_over_peak": lambda r: r["transport"]["T_tail_end_over_peak"],
         "late_band_fraction_062_078": lambda r: r["late_band_fraction_062_078"],
         "p99_over_p10": lambda r: r["contrast"]["p99_over_p10"],
         "snap_fL_bare": lambda r: r["hh_snapshot"]["fL_bare"],
@@ -222,6 +307,7 @@ def main() -> None:
         "spec_npeaks_060_080": lambda r: r["spec_060_080"]["n_peaks"],
     }
 
+    fam_summary = {}
     for fam in FAMILIES:
         rows = [r for r in primary if r["family"] == fam]
         if not rows:
@@ -230,42 +316,83 @@ def main() -> None:
         for lz in sorted(set(r["Lz"] for r in rows)):
             sub = [r for r in rows if abs(r["Lz"] - lz) < 1e-6]
             by_lz[f"Lz={lz:g}"] = {k: agg_stats(sub, fn) for k, fn in metrics.items()}
-        # Size-dependent attenuation slope: ln(total_T_int) = a - Lz / xi_att
         xs = np.array([r["Lz"] for r in rows], dtype=np.float64)
-        ys = np.log(np.maximum(1e-30, np.array([r["transport"]["total_T_int"] for r in rows])))
-        if len(set(xs)) >= 2:
-            sl, ic = np.polyfit(xs, ys, 1)
-            # Also power-law fit ln(T) vs ln(Lz) (Ohm's law T ~ 1/Lz gives slope ~ -1!).
-            pl_sl, _ = np.polyfit(np.log(xs), ys, 1)
-            atten = {
-                "dlnT_dLz": round(float(sl), 6),
-                "attenuation_length_r_eq": round(float(-1.0 / sl), 5) if sl < -1e-9 else None,
-                "power_law_exponent_dlnT_dlnLz": round(float(pl_sl), 5),
-            }
-        else:
-            atten = {}
+        ys = np.log(np.maximum(1e-30, np.array([r["transport"]["T_flux"] for r in rows])))
+        atten = ols_slope_with_se(xs, ys) if len(set(xs)) >= 2 else {}
         fam_summary[fam] = {
             "n_runs": len(rows),
             "pooled": {k: agg_stats(rows, fn) for k, fn in metrics.items()},
             "by_Lz": by_lz,
-            "size_scaling_T_int": atten,
+            "size_scaling_T_flux": atten,
         }
 
-    # Mesh convergence table.
+    # Mesh convergence table (exact same physical geometry verified by hash!).
     mesh_cmp = []
+    mesh_metrics = [
+        "T_flux", "R_flux", "T_plus_R", "U_rem_frac", "energy_balance_err",
+        "m070_fL_bare", "m070_fL_eps", "m070_fL_air", "m070_fL_diel",
+        "m070_ipr", "m100_fL_bare", "m100_ipr",
+        "trans_crosspol_ratio", "D_early_uncorr", "D_late_uncorr",
+        "slowdown_ratio", "beta_D_late", "p99_over_p10",
+        "spec_g_full", "spec_r_full", "spec_g_060_080",
+        "rho_slab_vox", "rho_slab_total_equiv",
+    ]
+    mesh_max_abs: dict[str, float] = {}
+    mesh_max_rel: dict[str, float] = {}
     for fam in ("hard_sphere_touch", "grf_irregular"):
         c = [r for r in mesh_pairs if r["family"] == fam and r["dx"] > 0.12]
         f = [r for r in mesh_pairs if r["family"] == fam and r["dx"] <= 0.12]
         if c and f:
             rc, rf = c[0], f[0]
+            gc, gf = rc["geometry"], rf["geometry"]
+            diffs = {}
+            for mk in mesh_metrics:
+                vc = metrics[mk](rc)
+                vf = metrics[mk](rf)
+                if vc is None or vf is None:
+                    diffs[mk] = {"coarse": vc, "fine": vf, "abs_diff": None, "rel_diff": None}
+                    continue
+                vc, vf = float(vc), float(vf)
+                ad = abs(vf - vc)
+                rd = ad / max(1e-30, abs(vf))
+                diffs[mk] = {
+                    "coarse": round(vc, 6),
+                    "fine": round(vf, 6),
+                    "signed_diff_fine_minus_coarse": round(vf - vc, 6),
+                    "abs_diff": round(ad, 6),
+                    "rel_diff": round(rd, 5),
+                }
+                mesh_max_abs[mk] = max(mesh_max_abs.get(mk, 0.0), ad)
+                mesh_max_rel[mk] = max(mesh_max_rel.get(mk, 0.0), rd)
             mesh_cmp.append({
                 "family": fam,
                 "Lz": rc["Lz"],
                 "dx_coarse": rc["dx"],
                 "dx_fine": rf["dx"],
-                "T_int_coarse": rc["transport"]["total_T_int"],
-                "T_int_fine": rf["transport"]["total_T_int"],
-                "T_int_rel_diff": round(abs(rf["transport"]["total_T_int"] - rc["transport"]["total_T_int"]) / max(1e-30, rf["transport"]["total_T_int"]), 5),
+                "grain_list_hash_coarse": gc["grain_list_hash"],
+                "grain_list_hash_fine": gf["grain_list_hash"],
+                "grain_list_hash_match": gc["grain_list_hash"] == gf["grain_list_hash"],
+                "n_grains_slab_coarse": rc["packing"]["n_grains_slab"],
+                "n_grains_slab_fine": rf["packing"]["n_grains_slab"],
+                "grain_z_min_rel_coarse": gc["grain_z_min_rel"],
+                "grain_z_min_rel_fine": gf["grain_z_min_rel"],
+                "grain_z_max_rel_coarse": gc["grain_z_max_rel"],
+                "grain_z_max_rel_fine": gf["grain_z_max_rel"],
+                "diel_z_min_rel_coarse": gc["diel_z_min_rel"],
+                "diel_z_min_rel_fine": gf["diel_z_min_rel"],
+                "diel_z_max_rel_coarse": gc["diel_z_max_rel"],
+                "diel_z_max_rel_fine": gf["diel_z_max_rel"],
+                "z_mon_r_rel_match": abs(gc["z_mon_r_rel"] - gf["z_mon_r_rel"]) < 1e-12,
+                "z_src_rel_match": abs(gc["z_src_rel"] - gf["z_src_rel"]) < 1e-12,
+                "z_mon_t_rel_match": abs(gc["z_mon_t_rel"] - gf["z_mon_t_rel"]) < 1e-12,
+                "n_diel_src_mon_coarse": gc["n_diel_mon_r"] + gc["n_diel_src"] + gc["n_diel_mon_t"],
+                "n_diel_src_mon_fine": gf["n_diel_mon_r"] + gf["n_diel_src"] + gf["n_diel_mon_t"],
+                "T_flux_coarse": rc["transport"]["T_flux"],
+                "T_flux_fine": rf["transport"]["T_flux"],
+                "T_flux_rel_diff": diffs["T_flux"]["rel_diff"],
+                "R_flux_coarse": rc["transport"]["R_flux"],
+                "R_flux_fine": rf["transport"]["R_flux"],
+                "R_flux_rel_diff": diffs["R_flux"]["rel_diff"],
                 "m070_fL_bare_coarse": rc["hh_mode_070"]["fL_bare"],
                 "m070_fL_bare_fine": rf["hh_mode_070"]["fL_bare"],
                 "m070_fL_eps_coarse": rc["hh_mode_070"]["fL_eps"],
@@ -274,10 +401,85 @@ def main() -> None:
                 "crosspol_fine": rf["transport"]["trans_crosspol_ratio"],
                 "D_early_coarse": rc["transport"]["D_early_uncorr"],
                 "D_early_fine": rf["transport"]["D_early_uncorr"],
+                "metrics": diffs,
             })
 
+    # Controlled pairwise uncertainty & ordering audit!
+    key_order_metrics = [
+        "T_flux", "R_flux", "m070_fL_bare", "m070_fL_eps", "m070_fL_air", "m070_fL_diel",
+        "m070_ipr", "m100_fL_bare", "m100_ipr", "trans_crosspol_ratio", "p99_over_p10",
+        "D_early_uncorr", "D_late_uncorr", "slowdown_ratio", "beta_D_late",
+        "spec_g_full", "spec_r_full", "spec_g_060_080", "T_tail_end_over_peak",
+    ]
+    pairwise_audit = {}
+    for famA, famB, label in PAIRWISE_CONTRASTS:
+        rowsA = {(r["Lz"], r["seed"]): r for r in primary if r["family"] == famA}
+        rowsB = {(r["Lz"], r["seed"]): r for r in primary if r["family"] == famB}
+        entry = {"fam_A": famA, "fam_B": famB, "metrics": {}}
+        for mk in key_order_metrics:
+            sA = fam_summary[famA]["pooled"][mk]
+            sB = fam_summary[famB]["pooled"][mk]
+            if sA["mean"] is None or sB["mean"] is None:
+                continue
+            diff = sA["mean"] - sB["mean"]
+            se_diff = math.sqrt(sA["se"] ** 2 + sB["se"] ** 2)
+            # Also paired diff across matched (Lz, seed) keys.
+            p_diffs = []
+            for key in sorted(set(rowsA) & set(rowsB)):
+                va, vb = metrics[mk](rowsA[key]), metrics[mk](rowsB[key])
+                if va is not None and vb is not None and math.isfinite(float(va)) and math.isfinite(float(vb)):
+                    p_diffs.append(float(va) - float(vb))
+            if len(p_diffs) > 1:
+                pa = np.asarray(p_diffs, dtype=np.float64)
+                p_se = float(pa.std(ddof=1)) / math.sqrt(len(pa))
+                p_mean = float(pa.mean())
+            else:
+                p_se = se_diff
+                p_mean = diff
+            m_abs = mesh_max_abs.get(mk, 0.0)
+            m_rel = mesh_max_rel.get(mk, 0.0)
+            ex_seed = abs(diff) > 2.0 * se_diff
+            ex_mesh_abs = abs(diff) > m_abs
+            ex_mesh_rel = (abs(diff) / max(1e-30, abs(sB["mean"]))) > m_rel
+            entry["metrics"][mk] = {
+                "mean_A": sA["mean"],
+                "se_A": sA["se"],
+                "mean_B": sB["mean"],
+                "se_B": sB["se"],
+                "diff_A_minus_B": round(diff, 6),
+                "ratio_A_over_B": round(sA["mean"] / sB["mean"], 5) if abs(sB["mean"]) > 1e-30 else None,
+                "se_diff_unpaired": round(se_diff, 6),
+                "welch_t": round(diff / se_diff, 3) if se_diff > 1e-30 else None,
+                "paired_diff_mean": round(p_mean, 6),
+                "paired_diff_se": round(p_se, 6),
+                "max_mesh_abs_diff": round(m_abs, 6),
+                "max_mesh_rel_diff": round(m_rel, 5),
+                "exceeds_2se": bool(ex_seed),
+                "exceeds_mesh_abs": bool(ex_mesh_abs),
+                "exceeds_mesh_rel": bool(ex_mesh_rel),
+                "resolved_ordering": bool(ex_seed and ex_mesh_abs),
+            }
+        # Also slope difference (seed uncertainty only; note mesh slope unmeasured directly at Lz=6).
+        sa = fam_summary[famA]["size_scaling_T_flux"]
+        sb = fam_summary[famB]["size_scaling_T_flux"]
+        if sa and sb:
+            sd = sa["dlnT_dLz"] - sb["dlnT_dLz"]
+            ss = math.sqrt(sa["dlnT_dLz_se"] ** 2 + sb["dlnT_dLz_se"] ** 2)
+            entry["size_slope_dlnT_dLz"] = {
+                "slope_A": sa["dlnT_dLz"], "se_A": sa["dlnT_dLz_se"],
+                "slope_B": sb["dlnT_dLz"], "se_B": sb["dlnT_dLz_se"],
+                "diff": round(sd, 6), "se_diff": round(ss, 6),
+                "exceeds_2se": bool(abs(sd) > 2.0 * ss),
+                "note": "mesh uncertainty on dlnT/dLz not directly measured (mesh pair is Lz=6 only)",
+            }
+        pairwise_audit[label] = entry
+
     out = {
+        "solver_version": "v3_physical_slab_signed_flux_passive_sponge",
         "selftest": selftest,
+        "selftest_matched": selftest_matched,
+        "selftest_dx12": selftest_dx12,
+        "laminate_control": laminate_ctrl,
         "total_simulation_files": len(files),
         "primary_runs": len(primary),
         "deep_runs": len(deep_runs),
@@ -286,11 +488,33 @@ def main() -> None:
         "hh_max_div_ET_rel": hh_max_div,
         "hh_max_orth_LT_rel": hh_max_orth,
         "non_overlap_violations_total": ov_violations_nonov,
+        "geometry_audit": {
+            "diel_cells_on_src_or_monitors_total": diel_src_mon_total,
+            "min_gap_to_mon_r": round(min_gap_mon_r, 6),
+            "min_gap_to_src": round(min_gap_src, 6),
+            "min_gap_to_mon_t": round(min_gap_mon_t, 6),
+        },
+        "energy_conservation_audit": {
+            "max_abs_energy_balance_err": max_abs_ebal_err,
+            "max_U_rem_frac": max_u_rem,
+            "T_plus_R_min_all": round(min_tpr, 6),
+            "T_plus_R_max_all": round(max_tpr, 6),
+            "T_plus_R_min_vacuum_bg": round(min_tpr_vacbg, 6),
+            "T_plus_R_max_vacuum_bg": round(max_tpr_vacbg, 6),
+        },
         "family_summary": fam_summary,
         "mesh_convergence": mesh_cmp,
+        "mesh_max_abs_diff": {k: round(v, 6) for k, v in mesh_max_abs.items()},
+        "mesh_max_rel_diff": {k: round(v, 5) for k, v in mesh_max_rel.items()},
+        "pairwise_uncertainty_audit": pairwise_audit,
         "deep_late_time_runs": [
             {
                 "family": r["family"], "Lz": r["Lz"], "t_max": r["t_max"],
+                "T_flux": r["transport"]["T_flux"],
+                "R_flux": r["transport"]["R_flux"],
+                "T_plus_R": r["transport"]["T_plus_R"],
+                "U_rem_frac": r["transport"]["U_rem_frac"],
+                "energy_balance_err": r["transport"]["energy_balance_err"],
                 "slowdown_ratio": r["transport"]["slowdown_ratio_Dlate_over_Dearly"],
                 "beta_D_late": r["transport"]["beta_D_late"],
                 "T_tail_end_over_peak": r["transport"]["T_tail_end_over_peak"],
@@ -306,9 +530,22 @@ def main() -> None:
             {
                 "tag": r["tag"], "family": r["family"], "Lz": r["Lz"], "seed": r["seed"],
                 "rho_box": r["packing"]["rho_box"], "rho_vox": r["packing"]["rho_slab_vox"],
+                "rho_total_equiv": r["geometry"]["rho_slab_total_equiv"],
+                "n_diel_mon_r": r["geometry"]["n_diel_mon_r"],
+                "n_diel_src": r["geometry"]["n_diel_src"],
+                "n_diel_mon_t": r["geometry"]["n_diel_mon_t"],
+                "min_gap_src": r["geometry"]["min_gap_to_src"],
+                "min_gap_mon_t": r["geometry"]["min_gap_to_mon_t"],
+                "grain_list_hash": r["geometry"]["grain_list_hash"],
+                "ov_viol": r["packing"]["overlap_violations"],
                 "Psi": r["packing"]["mean_sphericity"], "nn_gap": r["packing"]["mean_nn_gap"],
-                "S0": r["packing"]["S0_lowq"], "T_int": r["transport"]["total_T_int"],
-                "R_int": r["transport"]["total_R_int"],
+                "S0": r["packing"]["S0_lowq"],
+                "F_inc": r["transport"]["F_inc"],
+                "T_flux": r["transport"]["T_flux"],
+                "R_flux": r["transport"]["R_flux"],
+                "T_plus_R": r["transport"]["T_plus_R"],
+                "U_rem_frac": r["transport"]["U_rem_frac"],
+                "energy_balance_err": r["transport"]["energy_balance_err"],
                 "crosspol_T": r["transport"]["trans_crosspol_ratio"],
                 "D_early": r["transport"]["D_early_uncorr"],
                 "D_late": r["transport"]["D_late_uncorr"],
@@ -329,18 +566,43 @@ def main() -> None:
     }
     OUT.write_text(json.dumps(out, indent=2) + "\n")
     print(f"Wrote {OUT}")
-    print(f"Theorem 1 violations: {t1_violations} / {3*len(files)}  max div={hh_max_div:.2e}  max orth={hh_max_orth:.2e}  ov_viol={ov_violations_nonov}")
+    print(
+        f"T1 viol={t1_violations}/{3*len(files)}  max div={hh_max_div:.2e}  max orth={hh_max_orth:.2e}  "
+        f"ov_viol={ov_violations_nonov}  diel_src_mon={diel_src_mon_total}  "
+        f"min_gap_src={min_gap_src:.3f}  min_gap_mon_t={min_gap_mon_t:.3f}  "
+        f"max|ebal_err|={max_abs_ebal_err:.2e}  T+R=[{min_tpr:.5f}, {max_tpr:.5f}]  max_U_rem={max_u_rem:.2e}"
+    )
     print("\n=== FAMILY SUMMARY (POOLED Lz=9,12,15) ===")
-    hdr = f"{'family':22s} {'Psi':>6s} {'gap':>7s} {'S0':>6s} {'T_int':>8s} {'dlnT/dL':>8s} {'D_rat':>6s} {'betaD':>7s} {'fL070':>6s} {'fLair':>6s} {'fLdiel':>6s} {'xpolT':>7s} {'IPR070':>7s} {'p99/10':>7s} {'g_full':>6s}"
+    hdr = f"{'family':22s} {'Psi':>5s} {'gap':>6s} {'S0':>5s} {'T_flux':>7s} {'R_flux':>7s} {'T+R':>7s} {'dlnT/dL':>8s} {'D_rat':>5s} {'betaD':>6s} {'fL070':>6s} {'xpolT':>6s} {'IPR070':>6s} {'p99/10':>6s} {'g_full':>6s}"
     print(hdr)
     for fam, d in fam_summary.items():
         p = d["pooled"]
-        sc = d["size_scaling_T_int"]
+        sc = d["size_scaling_T_flux"]
         g = lambda k: f"{p[k]['mean']:.3f}" if p[k]['mean'] is not None else "  NA "
-        print(f"{fam:22s} {g('mean_sphericity'):>6s} {p['mean_nn_gap']['mean']:+7.3f} {g('S0_lowq'):>6s} "
-              f"{p['total_T_int']['mean']:8.4f} {sc.get('dlnT_dLz',0):+8.4f} {g('slowdown_ratio'):>6s} {p['beta_D_late']['mean']:+7.3f} "
-              f"{g('m070_fL_bare'):>6s} {g('m070_fL_air'):>6s} {g('m070_fL_diel'):>6s} "
-              f"{p['trans_crosspol_ratio']['mean']:7.4f} {g('m070_ipr'):>7s} {p['p99_over_p10']['mean']:7.2f} {g('spec_g_full'):>6s}")
+        print(
+            f"{fam:22s} {g('mean_sphericity'):>5s} {p['mean_nn_gap']['mean']:+6.3f} {g('S0_lowq'):>5s} "
+            f"{p['T_flux']['mean']:7.4f} {p['R_flux']['mean']:7.4f} {p['T_plus_R']['mean']:7.4f} "
+            f"{sc.get('dlnT_dLz',0):+8.4f} {g('slowdown_ratio'):>5s} {p['beta_D_late']['mean']:+6.3f} "
+            f"{g('m070_fL_bare'):>6s} {p['trans_crosspol_ratio']['mean']:6.3f} {g('m070_ipr'):>6s} "
+            f"{p['p99_over_p10']['mean']:6.2f} {g('spec_g_full'):>6s}"
+        )
+    print("\n=== MESH CONVERGENCE (Lz=6, s101, dx=1/6 vs 1/12) ===")
+    for mc in mesh_cmp:
+        print(
+            f"{mc['family']:20s} hash_match={mc['grain_list_hash_match']} "
+            f"diel_z=[{mc['diel_z_min_rel_coarse']:.3f},{mc['diel_z_max_rel_coarse']:.3f}] vs "
+            f"[{mc['diel_z_min_rel_fine']:.3f},{mc['diel_z_max_rel_fine']:.3f}]  "
+            f"T={mc['T_flux_coarse']:.4f}->{mc['T_flux_fine']:.4f} ({100*mc['T_flux_rel_diff']:.2f}%)  "
+            f"R={mc['R_flux_coarse']:.4f}->{mc['R_flux_fine']:.4f} ({100*mc['R_flux_rel_diff']:.2f}%)  "
+            f"fL070={mc['m070_fL_bare_coarse']:.4f}->{mc['m070_fL_bare_fine']:.4f}  "
+            f"D_early={mc['D_early_coarse']:.4f}->{mc['D_early_fine']:.4f}"
+        )
+    print("\n=== PAIRWISE ORDERING AUDIT (resolved = >2*SE AND >max_mesh_abs) ===")
+    for label, entry in pairwise_audit.items():
+        res = [k for k, v in entry["metrics"].items() if v["resolved_ordering"]]
+        unres = [k for k, v in entry["metrics"].items() if not v["resolved_ordering"]]
+        print(f"{label:30s} RESOLVED({len(res)}): {res}")
+        print(f"{'':30s} UNRESOLVED({len(unres)}): {unres}")
 
 
 if __name__ == "__main__":

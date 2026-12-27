@@ -1,6 +1,7 @@
 {
-  "problem": "PC-001964",
+  "problem": "PC-1964",
   "status": "partial_result",
+  "revision": 1,
   "title": "Quantitative role of wavelength-scale local geometrical complexity in 3D vector light localization",
   "theorems": {
     "T1_sharp_max_fL_bare_n3": 0.64,
@@ -18,18 +19,35 @@
     "T3_fresnel_ze_over_lstar_neff187": 4.515388,
     "T3_discriminant_kL16_uncorr121_neff187": "negative_no_real_root"
   },
-  "slurm_3d_maxwell_v2": {
+  "slurm_3d_maxwell_v3": {
     "total_runs": 71,
     "primary_runs": 63,
     "deep_runs": 4,
     "mesh_pair_runs": 4,
-    "selftest_tfsf_leak": 2.34321883155e-14,
-    "selftest_sponge_refl": 8.53590785499e-14,
-    "hh_max_div_ET_rel": 5.01e-15,
-    "hh_max_orth_LT_rel": 1.24e-15,
-    "non_overlap_violations_total": 18,
-    "grf_matched_fL070_collapse_ratio": 9.37,
-    "grf_vs_hs_fine_D_early_ratio": 0.325
+    "diel_cells_on_src_or_monitors": 0,
+    "min_gap_src_r_eq": 2.0,
+    "min_gap_mon_t_r_eq": 2.0,
+    "min_gap_mon_r_r_eq": 3.0,
+    "selftest_vac_dx6_T_flux": 1.0,
+    "selftest_vac_dx6_R_flux": 1.30102786502e-14,
+    "selftest_vac_dx6_energy_balance_err": 4.26325641456e-14,
+    "selftest_matched_dx6_T_flux": 0.999999999999,
+    "selftest_vac_dx12_T_flux": 1.0,
+    "laminate_dx6_T_plus_R": 0.9999999969,
+    "laminate_dx6_energy_balance_err": -3.126454429e-09,
+    "T_plus_R_range_all_71": [0.995913, 0.999991],
+    "max_U_rem_frac_all_71": 0.004084,
+    "max_abs_energy_balance_err_all_71": 1.310778569e-05,
+    "hh_max_div_ET_rel": 6.982573793e-15,
+    "hh_max_orth_LT_rel": 3.582048444e-15,
+    "non_overlap_violations_total": 0,
+    "mesh_hash_match_both_pairs": true,
+    "mesh_T_flux_rel_diff_hs_grf": [0.00716, 0.01065],
+    "mesh_R_flux_rel_diff_hs_grf": [0.00841, 0.01649],
+    "grf_matched_fL070_collapse_ratio": 9.38,
+    "grf_matched_fLeps070_collapse_ratio": 10.92,
+    "grf_matched_p99_p10_collapse_ratio": 3.52,
+    "grf_vs_hs_fine_D_early_ratio": 1.024
   },
   "zenodo_audit": {
     "doi": "10.5281/zenodo.20937859",

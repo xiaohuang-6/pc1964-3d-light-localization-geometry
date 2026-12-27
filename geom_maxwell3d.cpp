@@ -1,5 +1,5 @@
 // geom_maxwell3d.cpp
-// Self-contained full-vector 3D Maxwell Yee-FDTD + CPML slab solver
+// Self-contained full-vector 3D Maxwell Yee-FDTD + passive absorbing sponge slab solver
 // with controlled packing families (overlapping spheres, touching hard spheres,
 // gap-enforced hard spheres, randomly oriented 2:1:1 spheroids, non-overlapping
 // Gaussian-random-field irregular grains, lattice-jittered SRO spheres, and
@@ -16,12 +16,14 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _OPENMP
@@ -157,7 +159,7 @@ static bool point_in_grain(const Grain& g, const Vec3& p, double Lx, double Ly) 
     double dy = min_img(p.y - g.c.y, Ly);
     double dz = p.z - g.c.z;
     double r2 = dx * dx + dy * dy + dz * dz;
-    double rc = g.scale * g.r_circ;
+    double rc = g.scale * g.r_circ * 1.04;
     if (r2 > rc * rc) return false;
     if (g.kind == 0) return r2 <= g.scale * g.scale;
     double r = std::sqrt(r2);
@@ -618,7 +620,7 @@ static std::vector<Grain> generate_packing(const std::string& family, double Lx,
         }
         mc_equilibrate(25, 0.25, min_gap);
         if (kind != 0) {
-            for (int fix_it = 0; fix_it < 160; ++fix_it) {
+            for (int fix_it = 0; fix_it < 600; ++fix_it) {
                 int bad = 0;
                 for (int i = 0; i < N; ++i) {
                     for (int j = i + 1; j < N; ++j) {
@@ -631,7 +633,7 @@ static std::vector<Grain> generate_packing(const std::string& family, double Lx,
                             double dz = b.c.z - grains[i].c.z;
                             double d = std::sqrt(dx * dx + dy * dy + dz * dz);
                             Vec3 nrm = (d > 1e-6) ? Vec3{dx / d, dy / d, dz / d} : Vec3{1.0, 0.0, 0.0};
-                            double push = 0.06;
+                            double push = (fix_it < 300) ? 0.06 : 0.04;
                             grains[i].c.x = std::fmod(grains[i].c.x - nrm.x * push + Lx, Lx);
                             grains[i].c.y = std::fmod(grains[i].c.y - nrm.y * push + Ly, Ly);
                             grains[i].c.z -= nrm.z * push;
@@ -745,15 +747,15 @@ static std::vector<Grain> generate_packing(const std::string& family, double Lx,
         if (gr > g_peak) g_peak = gr;
     }
 
-    // Retain all grains whose bounding sphere intersects [0, Lz_slab] (exact periodic bulk slab slice!).
+    // Retain whole grains whose centers lie strictly inside the physical slab [0, Lz_slab).
+    // Selection is completely independent of mesh spacing dx so dx=1/6 and dx=1/12 use the exact same sample.
     std::vector<Grain> slab_grains;
     int n_center_slab = 0;
     for (const auto& g : grains) {
-        double rc = g.scale * g.r_circ;
-        if (g.c.z + rc >= 0.0 && g.c.z - rc <= Lz_slab) {
+        if (g.c.z >= 0.0 && g.c.z < Lz_slab) {
             slab_grains.push_back(g);
+            n_center_slab++;
         }
-        if (g.c.z >= 0.0 && g.c.z < Lz_slab) n_center_slab++;
     }
 
     st.rho_target = rho_target;
@@ -1004,41 +1006,106 @@ struct SimConfig {
     int steps = 32000;
     uint64_t seed = 101;
     bool index_matched = false;
+    bool vacuum = false;
     bool selftest = false;
     bool packonly = false;
     bool laminate_test = false;
     std::string out_path = "";
 };
 
+struct GeomAudit {
+    std::string grain_list_hash;
+    double grain_z_min_rel;
+    double grain_z_max_rel;
+    double diel_z_min_rel;
+    double diel_z_max_rel;
+    double z_mon_r_rel;
+    double z_src_rel;
+    double z_mon_t_rel;
+    double rho_slab_total_equiv;
+    double min_gap_to_src;
+    double min_gap_to_mon_t;
+    double min_gap_to_mon_r;
+    long long n_diel_mon_r;
+    long long n_diel_src;
+    long long n_diel_mon_t;
+};
+
+static std::string hash_grain_list(const std::vector<Grain>& grains) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&](const void* ptr, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    uint64_t cnt = static_cast<uint64_t>(grains.size());
+    mix_bytes(&cnt, sizeof(cnt));
+    for (const auto& g : grains) {
+        mix_bytes(&g.kind, sizeof(g.kind));
+        mix_bytes(&g.c.x, sizeof(g.c.x));
+        mix_bytes(&g.c.y, sizeof(g.c.y));
+        mix_bytes(&g.c.z, sizeof(g.c.z));
+        mix_bytes(&g.scale, sizeof(g.scale));
+        mix_bytes(&g.r_circ, sizeof(g.r_circ));
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h;
+    return oss.str();
+}
+
 static void fill_permittivity_yee(
     int Nx, int Ny, int Nz, double dx, double z_slab0, double Lz_slab,
     double eps_bg, double eps_grain, const std::vector<Grain>& grains,
     std::vector<double>& epsx, std::vector<double>& epsy, std::vector<double>& epsz,
-    double& rho_slab_vox, int sub_n = 4) {
+    double& rho_slab_vox, double& rho_slab_total_equiv,
+    double& grain_z_min_rel, double& grain_z_max_rel,
+    int sub_n = 4) {
     double Lx = Nx * dx, Ly = Ny * dx;
     auto id = [&](int i, int j, int k) -> size_t {
         return (static_cast<size_t>(k) * Ny + j) * Nx + i;
     };
-    int k_lo = std::max(0, static_cast<int>(std::floor(z_slab0 / dx)) - 14);
-    int k_hi = std::min(Nz, static_cast<int>(std::ceil((z_slab0 + Lz_slab) / dx)) + 14);
     std::fill(epsx.begin(), epsx.end(), eps_bg);
     std::fill(epsy.begin(), epsy.end(), eps_bg);
     std::fill(epsz.begin(), epsz.end(), eps_bg);
+    if (grains.empty()) {
+        rho_slab_vox = 0.0;
+        rho_slab_total_equiv = 0.0;
+        grain_z_min_rel = 0.0;
+        grain_z_max_rel = 0.0;
+        return;
+    }
 
-    // Pre-build simple Z-slab bucket of grains for blazing fast lookup.
-    int nz_b = std::max(1, static_cast<int>(std::ceil(Lz_slab / 1.5)) + 6);
+    // Physical bounding interval of all grains (no dx-dependent cell cutoff!).
+    double z_min_phys = 1e9, z_max_phys = -1e9;
+    for (const auto& g : grains) {
+        double rc_safe = g.scale * g.r_circ * 1.04;
+        z_min_phys = std::min(z_min_phys, g.c.z - rc_safe);
+        z_max_phys = std::max(z_max_phys, g.c.z + rc_safe);
+    }
+    grain_z_min_rel = z_min_phys;
+    grain_z_max_rel = z_max_phys;
+
+    int k_lo = std::max(0, static_cast<int>(std::floor((z_slab0 + z_min_phys - 2.0 * dx) / dx)));
+    int k_hi = std::min(Nz, static_cast<int>(std::ceil((z_slab0 + z_max_phys + 2.0 * dx) / dx)));
+
+    // Pre-build Z-slab buckets spanning the full physical grain extent (plus 1.0 r_eq margin).
+    double zb0 = z_min_phys - 1.0;
+    double zb1 = z_max_phys + 1.0;
+    const double bw = 1.5;
+    int nz_b = std::max(1, static_cast<int>(std::ceil((zb1 - zb0) / bw)) + 2);
     std::vector<std::vector<int>> zbuck(nz_b);
     for (int gi = 0; gi < static_cast<int>(grains.size()); ++gi) {
-        double rc = grains[gi].scale * grains[gi].r_circ;
-        int b0 = std::max(0, static_cast<int>(std::floor((grains[gi].c.z - rc + 3.0) / 1.5)));
-        int b1 = std::min(nz_b - 1, static_cast<int>(std::floor((grains[gi].c.z + rc + 3.0) / 1.5)));
+        double rc_safe = grains[gi].scale * grains[gi].r_circ * 1.04 + 0.5;
+        int b0 = std::max(0, static_cast<int>(std::floor((grains[gi].c.z - rc_safe - zb0) / bw)));
+        int b1 = std::min(nz_b - 1, static_cast<int>(std::floor((grains[gi].c.z + rc_safe - zb0) / bw)));
         for (int b = b0; b <= b1; ++b) zbuck[b].push_back(gi);
     }
 
     auto sample_eps = [&](double x, double y, double z_world) -> double {
         double z_loc = z_world - z_slab0;
-        if (z_loc < -3.0 || z_loc > Lz_slab + 3.0) return eps_bg;
-        int b = static_cast<int>(std::floor((z_loc + 3.0) / 1.5));
+        int b = static_cast<int>(std::floor((z_loc - zb0) / bw));
         if (b < 0 || b >= nz_b) return eps_bg;
         Vec3 pt = {x, y, z_loc};
         for (int gi : zbuck[b]) {
@@ -1051,36 +1118,37 @@ static void fill_permittivity_yee(
     // Directional Farjadpour subcell effective permittivity (harmonic along edge axis, arithmetic transverse).
     // Strictly in [min(eps_bg, eps_grain), max(eps_bg, eps_grain)], symmetric positive-definite diagonal!
     double vox_fill_sum = 0.0;
+    double vox_fill_all = 0.0;
     long long vox_cnt = 0;
-    int ks0 = static_cast<int>(std::round(z_slab0 / dx));
-    int ks1 = static_cast<int>(std::round((z_slab0 + Lz_slab) / dx));
+    int ks0 = static_cast<int>(std::llround(z_slab0 / dx));
+    int ks1 = static_cast<int>(std::llround((z_slab0 + Lz_slab) / dx));
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:vox_fill_sum,vox_cnt)
+#pragma omp parallel for schedule(static) reduction(+:vox_fill_sum,vox_fill_all,vox_cnt)
 #endif
     for (int k = k_lo; k < k_hi; ++k) {
         for (int j = 0; j < Ny; ++j) {
             for (int i = 0; i < Nx; ++i) {
                 size_t p = id(i, j, k);
-                // Quick reject: check cell center against buckets; if > rc away from all, leave eps_bg.
                 double cx = (i + 0.5) * dx, cy = (j + 0.5) * dx, cz = (k + 0.5) * dx - z_slab0;
                 if (k >= ks0 && k < ks1) vox_cnt++;
-                int bc = static_cast<int>(std::floor((cz + 3.0) / 1.5));
+                int bc = static_cast<int>(std::floor((cz - zb0) / bw));
                 bool near = false;
                 if (bc >= 0 && bc < nz_b && !zbuck[bc].empty()) {
                     for (int gi : zbuck[bc]) {
                         double dxp = min_img(cx - grains[gi].c.x, Lx);
                         double dyp = min_img(cy - grains[gi].c.y, Ly);
                         double dzp = cz - grains[gi].c.z;
-                        double rlim = grains[gi].scale * grains[gi].r_circ + 1.1 * dx;
+                        double rlim = grains[gi].scale * grains[gi].r_circ * 1.04 + 1.6 * dx;
                         if (dxp * dxp + dyp * dyp + dzp * dzp <= rlim * rlim) { near = true; break; }
                     }
                 }
                 if (!near) continue;
 
-                // Track exact grain fill fraction at cell centers inside [z_slab0, z_slab0+Lz_slab].
-                if (k >= ks0 && k < ks1 && sample_eps(cx, cy, (k + 0.5) * dx) > 0.5 * (eps_bg + eps_grain)) {
-                    vox_fill_sum += 1.0;
+                // Track exact grain fill fraction at cell centers (both inside [z_slab0, z_slab0+Lz_slab] and total equiv).
+                if (sample_eps(cx, cy, (k + 0.5) * dx) > 0.5 * (eps_bg + eps_grain)) {
+                    vox_fill_all += 1.0;
+                    if (k >= ks0 && k < ks1) vox_fill_sum += 1.0;
                 }
                 // Ex edge centered at (i+0.5, j, k).
                 double inv_acc = 0.0;
@@ -1137,6 +1205,76 @@ static void fill_permittivity_yee(
         }
     }
     rho_slab_vox = (vox_cnt > 0) ? (vox_fill_sum / vox_cnt) : 0.0;
+    rho_slab_total_equiv = (vox_cnt > 0) ? (vox_fill_all / vox_cnt) : 0.0;
+}
+
+static GeomAudit audit_yee_geometry(
+    int Nx, int Ny, int Nz, double dx, double z_slab0, double Lz_slab,
+    int k_mon_r, int k_src, int k_mon_t, double eps_bg,
+    const std::vector<double>& epsx, const std::vector<double>& epsy, const std::vector<double>& epsz,
+    const std::vector<Grain>& grains, double grain_z_min_rel, double grain_z_max_rel,
+    double rho_slab_total_equiv) {
+    GeomAudit ga{};
+    ga.grain_list_hash = hash_grain_list(grains);
+    ga.grain_z_min_rel = grain_z_min_rel;
+    ga.grain_z_max_rel = grain_z_max_rel;
+    ga.rho_slab_total_equiv = rho_slab_total_equiv;
+    double z_slab1 = z_slab0 + Lz_slab;
+    ga.z_mon_r_rel = k_mon_r * dx - z_slab0;
+    ga.z_src_rel = k_src * dx - z_slab0;
+    ga.z_mon_t_rel = k_mon_t * dx - z_slab1;
+
+    auto id = [&](int i, int j, int k) -> size_t {
+        return (static_cast<size_t>(k) * Ny + j) * Nx + i;
+    };
+    auto is_diel = [&](int i, int j, int k) -> bool {
+        size_t p = id(i, j, k);
+        return (std::abs(epsx[p] - eps_bg) > 1e-12 ||
+                std::abs(epsy[p] - eps_bg) > 1e-12 ||
+                std::abs(epsz[p] - eps_bg) > 1e-12);
+    };
+    int k_min = Nz, k_max = -1;
+    for (int k = 0; k < Nz; ++k) {
+        bool any = false;
+        for (int j = 0; j < Ny && !any; ++j)
+            for (int i = 0; i < Nx; ++i)
+                if (is_diel(i, j, k)) { any = true; break; }
+        if (any) {
+            if (k < k_min) k_min = k;
+            if (k > k_max) k_max = k;
+        }
+    }
+    if (k_max >= k_min) {
+        ga.diel_z_min_rel = k_min * dx - z_slab0;
+        ga.diel_z_max_rel = (k_max + 1) * dx - z_slab1;
+        ga.min_gap_to_mon_r = k_min * dx - k_mon_r * dx;
+        ga.min_gap_to_src = k_min * dx - k_src * dx;
+        ga.min_gap_to_mon_t = k_mon_t * dx - (k_max + 1) * dx;
+    } else {
+        ga.diel_z_min_rel = 0.0;
+        ga.diel_z_max_rel = 0.0;
+        ga.min_gap_to_mon_r = 999.0;
+        ga.min_gap_to_src = 999.0;
+        ga.min_gap_to_mon_t = 999.0;
+    }
+    auto count_planes = [&](int k0, int k1) -> long long {
+        long long c = 0;
+        for (int k = std::max(0, k0); k <= std::min(Nz - 1, k1); ++k)
+            for (int j = 0; j < Ny; ++j)
+                for (int i = 0; i < Nx; ++i)
+                    if (is_diel(i, j, k)) c++;
+        return c;
+    };
+    ga.n_diel_mon_r = count_planes(k_mon_r - 1, k_mon_r);
+    ga.n_diel_src = count_planes(k_src - 1, k_src + 1);
+    ga.n_diel_mon_t = count_planes(k_mon_t - 1, k_mon_t);
+    if (ga.n_diel_mon_r != 0 || ga.n_diel_src != 0 || ga.n_diel_mon_t != 0) {
+        std::ostringstream msg;
+        msg << "Dielectric leaked onto source/monitor plane! n_diel_mon_r=" << ga.n_diel_mon_r
+            << " n_diel_src=" << ga.n_diel_src << " n_diel_mon_t=" << ga.n_diel_mon_t;
+        throw std::runtime_error(msg.str());
+    }
+    return ga;
 }
 
 static int run_simulation(const SimConfig& cfg) {
@@ -1145,8 +1283,15 @@ static int run_simulation(const SimConfig& cfg) {
     int Nx = static_cast<int>(std::llround(cfg.Lx * cfg.dx_inv));
     int Ny = static_cast<int>(std::llround(cfg.Ly * cfg.dx_inv));
     int Nz_slab = static_cast<int>(std::llround(cfg.Lz_slab * cfg.dx_inv));
+    // All buffer, source, monitor, and HH subdomain boundaries defined strictly in physical units (r_eq = 1.0).
+    // Whole grains with centers in [0, Lz_slab) remain strictly inside [-2.0, Lz_slab + 2.0] for all families.
+    const double L_air_phys = 5.5;
+    const double d_mon_r_phys = 4.5;
+    const double d_src_phys = 3.5;
+    const double d_mon_t_phys = 3.5;
+    const double d_hh_pad_phys = 2.5;
     int n_pml = 32;
-    int n_air = static_cast<int>(std::llround(3.5 * cfg.dx_inv)); // 3.5 r_eq air gap on each side
+    int n_air = static_cast<int>(std::llround(L_air_phys * cfg.dx_inv));
     int Nz = Nz_slab + 2 * (n_air + n_pml);
     int k_slab0 = n_pml + n_air;
     int k_slab1 = k_slab0 + Nz_slab;
@@ -1157,13 +1302,15 @@ static int run_simulation(const SimConfig& cfg) {
 
     PackingStats pstat{};
     std::vector<Grain> grains;
-    if (!cfg.selftest && !cfg.laminate_test) {
-        grains = generate_packing(cfg.family, Nx * dx, Ny * dx, Nz_slab * dx,
+    if (!cfg.selftest && !cfg.laminate_test && !cfg.vacuum) {
+        grains = generate_packing(cfg.family, cfg.Lx, cfg.Ly, cfg.Lz_slab,
                                   cfg.rho_target, cfg.seed, pstat);
     }
     if (cfg.packonly) {
         std::cout << std::setprecision(6) << cfg.family << " Lz=" << cfg.Lz_slab
                   << " rho_box=" << pstat.rho_box << " N_box=" << pstat.n_grains_box
+                  << " N_slab=" << pstat.n_grains_slab
+                  << " hash=" << hash_grain_list(grains)
                   << " r_circ=" << pstat.mean_r_circ << " Psi=" << pstat.mean_sphericity
                   << " nn_gap=" << pstat.mean_nn_gap << " S0=" << pstat.S0_lowq
                   << " Smax=" << pstat.S_max << " qmaxd=" << pstat.q_max_d
@@ -1176,7 +1323,8 @@ static int run_simulation(const SimConfig& cfg) {
     std::vector<double> Hx(Ntot, 0.0), Hy(Ntot, 0.0), Hz(Ntot, 0.0);
     std::vector<double> epsx(Ntot, eps_bg), epsy(Ntot, eps_bg), epsz(Ntot, eps_bg);
 
-    double rho_vox = 0.0;
+    double rho_vox = 0.0, rho_total_equiv = 0.0;
+    double grain_z_min_rel = 0.0, grain_z_max_rel = 0.0;
     if (cfg.laminate_test) {
         // Exact 1D planar laminate normal to z (44% eps=9, 56% eps=1) inside slab.
         for (int k = k_slab0; k < k_slab1; ++k) {
@@ -1188,10 +1336,11 @@ static int run_simulation(const SimConfig& cfg) {
                     epsx[p] = epsy[p] = epsz[p] = ep;
                 }
         }
-        rho_vox = 0.44;
-    } else if (!cfg.selftest) {
+        rho_vox = rho_total_equiv = 0.44;
+    } else if (!cfg.selftest && !cfg.vacuum) {
         fill_permittivity_yee(Nx, Ny, Nz, dx, z_slab0, Nz_slab * dx,
-                              eps_bg, eps_grain, grains, epsx, epsy, epsz, rho_vox, 4);
+                              eps_bg, eps_grain, grains, epsx, epsy, epsz,
+                              rho_vox, rho_total_equiv, grain_z_min_rel, grain_z_max_rel, 4);
     }
     pstat.rho_slab_vox = rho_vox;
 
@@ -1220,9 +1369,15 @@ static int run_simulation(const SimConfig& cfg) {
 
     double inv_dx = 1.0 / dx;
     double dt_dx = dt * inv_dx;
-    int k_src = n_pml + std::max(4, n_air / 2);
-    int k_mon_t = k_slab1 + std::max(3, n_air / 2);
-    int k_mon_r = n_pml + 2; // strictly in SF behind k_src for clean reflection monitoring
+    int k_mon_r = k_slab0 - static_cast<int>(std::llround(d_mon_r_phys * cfg.dx_inv));
+    int k_src = k_slab0 - static_cast<int>(std::llround(d_src_phys * cfg.dx_inv));
+    int k_mon_t = k_slab1 + static_cast<int>(std::llround(d_mon_t_phys * cfg.dx_inv));
+    if (k_mon_r <= n_pml || k_src <= k_mon_r || k_mon_t >= Nz - n_pml - 1) {
+        throw std::runtime_error("Invalid monitor/source index placement relative to sponge.");
+    }
+    GeomAudit ga = audit_yee_geometry(
+        Nx, Ny, Nz, dx, z_slab0, Nz_slab * dx, k_mon_r, k_src, k_mon_t, eps_bg,
+        epsx, epsy, epsz, grains, grain_z_min_rel, grain_z_max_rel, rho_total_equiv);
 
     // Broadband soft unidirectional plane-wave pulse (J_x + M_y) centered at kr_center.
     double sigma_t = 1.0 / cfg.kr_sigma;
@@ -1242,14 +1397,15 @@ static int run_simulation(const SimConfig& cfg) {
         freq_kr[f] = kr_min + (kr_max - kr_min) * f / (n_freq - 1);
     std::vector<std::complex<double>> spec_Ex(n_freq, {0.0, 0.0}), spec_Ey(n_freq, {0.0, 0.0});
     std::vector<std::complex<double>> spec_inc(n_freq, {0.0, 0.0});
-    // Record late-time complex phasor of 3D E inside slab buffer at kr = 0.70 and kr = 1.00!
-    int k_sub0 = std::max(n_pml, k_slab0 - 6);
-    int k_sub1 = std::min(Nz - n_pml, k_slab1 + 6);
+    // Record late-time complex phasor of 3D E inside physical slab buffer [z_slab0-2.5, z_slab1+2.5] at kr = 0.70 and kr = 1.00!
+    int hh_pad = static_cast<int>(std::llround(d_hh_pad_phys * cfg.dx_inv));
+    int k_sub0 = std::max(n_pml, k_slab0 - hh_pad);
+    int k_sub1 = std::min(Nz - n_pml, k_slab1 + hh_pad);
     int Nz_sub = k_sub1 - k_sub0;
     size_t Nsub = static_cast<size_t>(Nz_sub) * Nxy;
     std::vector<std::complex<double>> mode070_x, mode070_y, mode070_z;
     std::vector<std::complex<double>> mode100_x, mode100_y, mode100_z;
-    bool record_modes = (!cfg.selftest && !cfg.laminate_test);
+    bool record_modes = (!cfg.selftest && !cfg.laminate_test && !cfg.vacuum);
     if (record_modes) {
         mode070_x.assign(Nsub, {0, 0}); mode070_y.assign(Nsub, {0, 0}); mode070_z.assign(Nsub, {0, 0});
         mode100_x.assign(Nsub, {0, 0}); mode100_y.assign(Nsub, {0, 0}); mode100_z.assign(Nsub, {0, 0});
@@ -1261,34 +1417,38 @@ static int run_simulation(const SimConfig& cfg) {
     // Effective arrival time estimate t_a = t0 + n_eff * Lz_slab.
     double n_eff_est = std::sqrt((1.0 - cfg.rho_target) + cfg.rho_target * eps_grain);
     double t_a = t0 + n_eff_est * cfg.Lz_slab;
-    // Late-time spectral start: after early diffusive peak (t_cut = min(0.42*T_max, t0 + max(8*t_a_tr, 100))).
+    // Late-time spectral start: after early diffusive peak (t_cut = min(0.45*T_max, t0 + max(6*t_tr, 180))).
     double t_max = cfg.steps * dt;
     double t_tr = n_eff_est * cfg.Lz_slab;
     double t_cut_spec = std::min(0.45 * t_max, t0 + std::max(6.0 * t_tr, 180.0));
     if (cfg.selftest) t_cut_spec = 1e9;
 
     // Exact 1D auxiliary grid for TFSF plane-wave incidence (Taflove Sec. 5.6):
-    // wide buffer behind & ahead of k_src so zero Mur echo reaches k_src before t_clear_1d!
-    int N1d = 600;
+    // sized dynamically from t_clear_1d/dt so zero Mur echo can reach k_src before t_clear_1d at ANY dx!
+    double t_clear_1d = t0 + 14.0 * sigma_t;
+    int half1d = static_cast<int>(std::ceil(t_clear_1d / dt)) + 64;
+    int N1d = 2 * half1d;
     std::vector<double> e_inc(N1d, 0.0), h_inc(N1d, 0.0);
-    double e_inc_prev_r = 0.0;
-    double mur_c = (n_bg * dt_dx - 1.0) / (n_bg * dt_dx + 1.0);
-    double inv_mur = (dt / (n_bg * dx) - 1.0) / (dt / (n_bg * dx) + 1.0);
-    (void)mur_c;
     double S_bg = dt_dx / n_bg;
     double mur_bg = (S_bg - 1.0) / (S_bg + 1.0);
-    int src1d = 300;
-    int off_1d = k_src - 304;
-    double t_clear_1d = t0 + 14.0 * sigma_t;
+    int src1d = half1d;
+    int off_1d = k_src - (src1d + 4);
+    int m_inc = k_src - off_1d;
 
     std::vector<double> T_ts, T_t, T_cross_t;
     T_ts.reserve(cfg.steps / 16 + 4);
     T_t.reserve(cfg.steps / 16 + 4);
     T_cross_t.reserve(cfg.steps / 16 + 4);
 
+    // Previous-step tangential E on monitor planes & 1D incident plane for time-centered Yee Poynting flux.
+    std::vector<double> Ex_t_prev(Nxy, 0.0), Ey_t_prev(Nxy, 0.0);
+    std::vector<double> Ex_r_prev(Nxy, 0.0), Ey_r_prev(Nxy, 0.0);
+    double e_inc_prev = 0.0;
+
     double vac_peak_t = 0.0, vac_late_max = 0.0, vac_back_max = 0.0;
     double peak_T = 0.0, t_peak_T = 0.0;
-    double total_T_int = 0.0, total_Tx_int = 0.0, total_Ty_int = 0.0, total_R_int = 0.0;
+    double total_T_int_raw = 0.0, total_Tx_int = 0.0, total_Ty_int = 0.0, total_R_int_raw = 0.0;
+    double F_inc = 0.0;
     double energy_early = 0.0, energy_late = 0.0;
     bool hh_snap_done = false;
     HHResult hh_snap{};
@@ -1331,6 +1491,17 @@ static int run_simulation(const SimConfig& cfg) {
             for (int i = 0; i < Nx; ++i)
                 Hy[id(i, j, k_src - 1)] += dt_dx * e_inc_src;
 
+        // Snapshot E at t (before step 2 updates E to t+dt) for exact time-centered Yee Poynting flux.
+        for (int j = 0; j < Ny; ++j)
+            for (int i = 0; i < Nx; ++i) {
+                size_t q = static_cast<size_t>(j) * Nx + i;
+                size_t pt = id(i, j, k_mon_t);
+                size_t pr = id(i, j, k_mon_r);
+                Ex_t_prev[q] = Ex[pt]; Ey_t_prev[q] = Ey[pt];
+                Ex_r_prev[q] = Ex[pr]; Ey_r_prev[q] = Ey[pr];
+            }
+        e_inc_prev = e_inc[m_inc];
+
         // 2. Update E from curl(H).
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -1361,7 +1532,6 @@ static int run_simulation(const SimConfig& cfg) {
             e_inc[m] -= (dt_dx / eps_bg) * (h_inc[m] - h_inc[m - 1]);
         e_inc[0] = e_old_l + mur_bg * (e_inc[1] - e_inc[0]);
         e_inc[N1d - 1] = e_old_r + mur_bg * (e_inc[N1d - 2] - e_inc[N1d - 1]);
-        (void)e_inc_prev_r; (void)inv_mur;
         if (t < t0 + 8.0 * sigma_t) e_inc[src1d] += pulse(t + dt);
         // Exact TFSF correction on Ex(k_src) using h_inc[k_src-1 - off_1d] (already at t+0.5dt!).
         double h_inc_src = (t < t_clear_1d) ? h_inc[k_src - 1 - off_1d] : 0.0;
@@ -1370,32 +1540,41 @@ static int run_simulation(const SimConfig& cfg) {
             for (int i = 0; i < Nx; ++i)
                 Ex[id(i, j, k_src)] += d_ex;
 
-        // 3. Record monitors & spectra.
+        // 3. Record monitors & spectra (time- and space-centered SIGNED Yee Poynting flux; NO clipping!).
+        if (t < t_clear_1d) {
+            double e_ic = 0.5 * (e_inc[m_inc] + e_inc_prev);
+            double h_ic = 0.5 * (h_inc[m_inc] + h_inc[m_inc - 1]);
+            F_inc += e_ic * h_ic * dt;
+        }
         double ex_avg = 0.0, ey_avg = 0.0, sz_t = 0.0, it_x = 0.0, it_y = 0.0, sr_avg = 0.0;
         for (int j = 0; j < Ny; ++j)
             for (int i = 0; i < Nx; ++i) {
+                size_t q = static_cast<size_t>(j) * Nx + i;
                 size_t pt = id(i, j, k_mon_t);
                 double exv = Ex[pt], eyv = Ey[pt];
-                double hxv = 0.5 * (Hx[pt] + Hx[id(i, j, k_mon_t - 1)]);
-                double hyv = 0.5 * (Hy[pt] + Hy[id(i, j, k_mon_t - 1)]);
+                double ex_tc = 0.5 * (exv + Ex_t_prev[q]);
+                double ey_tc = 0.5 * (eyv + Ey_t_prev[q]);
+                double hx_tc = 0.5 * (Hx[pt] + Hx[id(i, j, k_mon_t - 1)]);
+                double hy_tc = 0.5 * (Hy[pt] + Hy[id(i, j, k_mon_t - 1)]);
                 ex_avg += exv; ey_avg += eyv;
-                sz_t += (exv * hyv - eyv * hxv);
+                sz_t += (ex_tc * hy_tc - ey_tc * hx_tc);
                 it_x += exv * exv; it_y += eyv * eyv;
 
                 size_t pr = id(i, j, k_mon_r);
-                double erx = Ex[pr], ery = Ey[pr];
-                double hrx = 0.5 * (Hx[pr] + Hx[id(i, j, k_mon_r - 1)]);
-                double hry = 0.5 * (Hy[pr] + Hy[id(i, j, k_mon_r - 1)]);
-                sr_avg += -(erx * hry - ery * hrx);
+                double erx_c = 0.5 * (Ex[pr] + Ex_r_prev[q]);
+                double ery_c = 0.5 * (Ey[pr] + Ey_r_prev[q]);
+                double hrx_c = 0.5 * (Hx[pr] + Hx[id(i, j, k_mon_r - 1)]);
+                double hry_c = 0.5 * (Hy[pr] + Hy[id(i, j, k_mon_r - 1)]);
+                sr_avg += -(erx_c * hry_c - ery_c * hrx_c);
             }
         double inv_nxy = 1.0 / Nxy;
         ex_avg *= inv_nxy; ey_avg *= inv_nxy;
         double I_tot = (it_x + it_y) * inv_nxy;
         double I_y = it_y * inv_nxy;
-        total_T_int += std::max(0.0, sz_t * inv_nxy) * dt;
+        total_T_int_raw += sz_t * inv_nxy * dt;
         total_Tx_int += it_x * inv_nxy * dt;
         total_Ty_int += it_y * inv_nxy * dt;
-        if (t > t0 + 2.0 * sigma_t) total_R_int += std::max(0.0, sr_avg * inv_nxy) * dt;
+        total_R_int_raw += sr_avg * inv_nxy * dt;
         if (I_tot > peak_T) { peak_T = I_tot; t_peak_T = t; }
         if (cfg.selftest) {
             if (I_tot > vac_peak_t) vac_peak_t = I_tot;
@@ -1450,7 +1629,7 @@ static int run_simulation(const SimConfig& cfg) {
             }
         }
         // Late-time intensity map for dark-channel contrast.
-        if (!cfg.selftest && !cfg.laminate_test && t >= t_cut_spec && (step % 64) == 0) {
+        if (!cfg.selftest && !cfg.laminate_test && !cfg.vacuum && t >= t_cut_spec && (step % 64) == 0) {
             late_avg_cnt++;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -1466,7 +1645,7 @@ static int run_simulation(const SimConfig& cfg) {
             }
         }
         // Late-time instantaneous HH snapshot at step = 0.65 * steps.
-        if (!cfg.selftest && !cfg.laminate_test && !hh_snap_done && step == (cfg.steps * 13) / 20) {
+        if (!cfg.selftest && !cfg.laminate_test && !cfg.vacuum && !hh_snap_done && step == (cfg.steps * 13) / 20) {
             hh_snap_done = true;
             std::vector<double> sx(Nsub), sy(Nsub), sz(Nsub), epx(Nsub), epy(Nsub), epz(Nsub);
             for (int k = 0; k < Nz_sub; ++k) {
@@ -1492,13 +1671,35 @@ static int run_simulation(const SimConfig& cfg) {
             energy_early = en;
         }
     }
+    // Remaining EM energy per unit transverse area strictly between k_mon_r and k_mon_t at t = t_max.
+    double U_rem_sum = 0.0;
+    for (int k = k_mon_r; k <= k_mon_t; ++k) {
+        double w_e = (k == k_mon_r || k == k_mon_t) ? 0.5 : 1.0;
+        bool in_h = (k < k_mon_t);
+        for (int j = 0; j < Ny; ++j)
+            for (int i = 0; i < Nx; ++i) {
+                size_t p = id(i, j, k);
+                U_rem_sum += 0.5 * w_e * (epsx[p] * Ex[p] * Ex[p] + epsy[p] * Ey[p] * Ey[p]);
+                if (in_h) {
+                    U_rem_sum += 0.5 * (epsz[p] * Ez[p] * Ez[p] +
+                                        Hx[p] * Hx[p] + Hy[p] * Hy[p] + Hz[p] * Hz[p]);
+                }
+            }
+    }
+    double U_rem_area = U_rem_sum * (dx / Nxy);
+    double F_inc_safe = std::max(1e-30, F_inc);
+    double T_flux = total_T_int_raw / F_inc_safe;
+    double R_flux = total_R_int_raw / F_inc_safe;
+    double U_rem_frac = U_rem_area / F_inc_safe;
+    double T_plus_R = T_flux + R_flux;
+    double energy_balance_err = (T_plus_R + U_rem_frac) - 1.0;
+
     if (cfg.selftest) {
         double en = 0.0;
         for (size_t p = 0; p < Ntot; ++p)
             en += 0.5 * (epsx[p] * Ex[p] * Ex[p] + epsy[p] * Ey[p] * Ey[p] + epsz[p] * Ez[p] * Ez[p]
                          + Hx[p] * Hx[p] + Hy[p] * Hy[p] + Hz[p] * Hz[p]);
         energy_late = en;
-        // Also run deterministic HH orthogonality test on random smooth field + laminate identity check!
         int Nts = 32;
         std::vector<double> ax(Nts * 16 * 16), ay(Nts * 16 * 16), az(Nts * 16 * 16);
         std::vector<double> ex(Nts * 16 * 16, 1.0), ey(Nts * 16 * 16, 1.0), ez(Nts * 16 * 16, 1.0);
@@ -1511,9 +1712,6 @@ static int run_simulation(const SimConfig& cfg) {
                     ax[p] = U(trng); ay[p] = U(trng); az[p] = U(trng);
                 }
         HHResult hht = helmholtz_hodge_yee(16, 16, Nts, 0.25, ax, ay, az, ex, ey, ez, 4, Nts - 4);
-        // Exact 1D laminate verification (44% eps=9, 56% eps=1, D_z = 1 inside [4, 29), smooth taper outside?
-        // Actually set constant D_z = 1 on periodic-like? Wait: with Dirichlet phi=0 at k=0,31 and E_z = 1/eps inside [3,28):
-        // E_z has zero net average shift if we subtract global mean <E_z> = 0.608889 so phi(0)=phi(31)=0!
         std::vector<double> lx(Nts * 16 * 16, 0.0), ly(Nts * 16 * 16, 0.0), lz(Nts * 16 * 16, 0.0);
         std::vector<double> le(Nts * 16 * 16, 1.0);
         int Nlam = 25;
@@ -1524,11 +1722,9 @@ static int run_simulation(const SimConfig& cfg) {
                 for (int i = 0; i < 16; ++i) {
                     size_t p = (static_cast<size_t>(k) * 16 + j) * 16 + i;
                     le[p] = ep;
-                    lz[p] = 1.0 / ep; // D_z = 1 inside slab; E_T = mean, E_L = E_z - E_T!
+                    lz[p] = 1.0 / ep;
                 }
         }
-        // Outside slab set E_z = e_mean so total integral matches? Even cleaner: set E_z = e_mean everywhere outside
-        // and note Dirichlet phi=0 enforces E_T = const = mean(E_z over [0, Nts-1]) = e_mean!
         for (int k = 0; k < Nts; ++k)
             if (k < 3 || k >= 3 + Nlam)
                 for (int j = 0; j < 16; ++j)
@@ -1537,15 +1733,21 @@ static int run_simulation(const SimConfig& cfg) {
                         le[p] = 1.0;
                         lz[p] = e_mean;
                     }
-        // Measure HH strictly inside slab [3, 28) via exact formula:
         HHResult hhl = helmholtz_hodge_yee(16, 16, Nts, 0.25, lx, ly, lz, le, le, le, 3, 3 + Nlam);
         double fL_exact_slab_avg = (0.44 * 0.56 * 64.0 / 81.0) /
                                    (e_mean * e_mean + 0.44 * 0.56 * 64.0 / 81.0);
         std::cout << std::setprecision(12)
                   << "{\n"
                   << "  \"selftest\": true,\n"
+                  << "  \"dx\": " << dx << ",\n"
+                  << "  \"eps_bg\": " << eps_bg << ",\n"
                   << "  \"vac_peak_I\": " << vac_peak_t << ",\n"
                   << "  \"vac_late_max_I\": " << vac_late_max << ",\n"
+                  << "  \"vac_F_inc\": " << F_inc << ",\n"
+                  << "  \"vac_T_flux\": " << T_flux << ",\n"
+                  << "  \"vac_R_flux\": " << R_flux << ",\n"
+                  << "  \"vac_U_rem_frac\": " << U_rem_frac << ",\n"
+                  << "  \"vac_energy_balance_err\": " << energy_balance_err << ",\n"
                   << "  \"tfsf_back_leak_ratio\": " << (vac_back_max / std::max(1e-30, vac_peak_t)) << ",\n"
                   << "  \"cpml_reflection_ratio\": " << (vac_late_max / std::max(1e-30, vac_peak_t)) << ",\n"
                   << "  \"energy_decay_ratio\": " << (energy_late / std::max(1e-30, energy_early)) << ",\n"
@@ -1709,12 +1911,37 @@ static int run_simulation(const SimConfig& cfg) {
        << "    \"g_peak\": " << pstat.g_peak << ",\n"
        << "    \"overlap_violations\": " << pstat.overlap_violations << "\n"
        << "  },\n"
+       << "  \"geometry\": {\n"
+       << "    \"grain_list_hash\": \"" << ga.grain_list_hash << "\",\n"
+       << "    \"grain_z_min_rel\": " << ga.grain_z_min_rel << ",\n"
+       << "    \"grain_z_max_rel\": " << ga.grain_z_max_rel << ",\n"
+       << "    \"diel_z_min_rel\": " << ga.diel_z_min_rel << ",\n"
+       << "    \"diel_z_max_rel\": " << ga.diel_z_max_rel << ",\n"
+       << "    \"z_mon_r_rel\": " << ga.z_mon_r_rel << ",\n"
+       << "    \"z_src_rel\": " << ga.z_src_rel << ",\n"
+       << "    \"z_mon_t_rel\": " << ga.z_mon_t_rel << ",\n"
+       << "    \"rho_slab_total_equiv\": " << ga.rho_slab_total_equiv << ",\n"
+       << "    \"min_gap_to_mon_r\": " << ga.min_gap_to_mon_r << ",\n"
+       << "    \"min_gap_to_src\": " << ga.min_gap_to_src << ",\n"
+       << "    \"min_gap_to_mon_t\": " << ga.min_gap_to_mon_t << ",\n"
+       << "    \"n_diel_mon_r\": " << ga.n_diel_mon_r << ",\n"
+       << "    \"n_diel_src\": " << ga.n_diel_src << ",\n"
+       << "    \"n_diel_mon_t\": " << ga.n_diel_mon_t << "\n"
+       << "  },\n"
        << "  \"transport\": {\n"
        << "    \"peak_T\": " << peak_T << ",\n"
        << "    \"t_peak_T\": " << t_peak_T << ",\n"
        << "    \"t_a_est\": " << t_a << ",\n"
-       << "    \"total_T_int\": " << total_T_int << ",\n"
-       << "    \"total_R_int\": " << total_R_int << ",\n"
+       << "    \"F_inc\": " << F_inc << ",\n"
+       << "    \"total_T_int_raw\": " << total_T_int_raw << ",\n"
+       << "    \"total_R_int_raw\": " << total_R_int_raw << ",\n"
+       << "    \"T_flux\": " << T_flux << ",\n"
+       << "    \"R_flux\": " << R_flux << ",\n"
+       << "    \"T_plus_R\": " << T_plus_R << ",\n"
+       << "    \"U_rem_frac\": " << U_rem_frac << ",\n"
+       << "    \"energy_balance_err\": " << energy_balance_err << ",\n"
+       << "    \"total_T_int\": " << T_flux << ",\n"
+       << "    \"total_R_int\": " << R_flux << ",\n"
        << "    \"trans_crosspol_ratio\": " << (total_Ty_int / std::max(1e-30, total_Tx_int + total_Ty_int)) << ",\n"
        << "    \"s_early\": " << s_early << ",\n"
        << "    \"s_mid\": " << s_mid << ",\n"
@@ -1779,6 +2006,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--selftest") cfg.selftest = true;
+        else if (a == "--vacuum") cfg.vacuum = true;
         else if (a == "--packonly") cfg.packonly = true;
         else if (a == "--laminate") cfg.laminate_test = true;
         else if (a == "--index_matched") cfg.index_matched = true;
@@ -1793,7 +2021,7 @@ int main(int argc, char** argv) {
     if (cfg.selftest) {
         cfg.Lx = cfg.Ly = 16.0 / 6.0;
         cfg.Lz_slab = 6.0;
-        cfg.steps = 2500;
+        if (cfg.steps == 32000) cfg.steps = 2500;
     }
     return run_simulation(cfg);
 }
